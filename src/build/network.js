@@ -9,6 +9,7 @@ import { DEVICES, baseMs, canLink, capacityOf, costOf } from './devices.js';
 
 export const KINDS = {
   static: { name: 'File', plural: 'Files' }, read: { name: 'Read', plural: 'Reads' }, write: { name: 'Write', plural: 'Writes' },
+  search: { name: 'Search', plural: 'Searches' }, live: { name: 'Live message', plural: 'Live messages' },
   ask: { name: 'AI question', plural: 'AI questions' }, act: { name: 'AI action', plural: 'AI actions' }, bot: { name: 'Bot', plural: 'Bots' },
 };
 const HIT = [0.5, 0.75, 0.92];
@@ -80,13 +81,14 @@ function walker(net, state, flags, sink, rec) {
   }
 
   function unitsFor(n, kind, extra) {
-    if (n.type === 'app') return kind === 'ask' || kind === 'act' ? 4 : 1;
-    if (n.type === 'db' || n.type === 'replica') return kind === 'write' ? 3 : 1;
+    if (n.type === 'app') return kind === 'ask' || kind === 'act' ? 4 : kind === 'live' ? (extra?.pushed ? 0.05 : 6) : 1;
+    if (n.type === 'db' || n.type === 'replica') return kind === 'write' ? 3 : kind === 'search' ? 15 : 1;
     if (n.type === 'llm' || n.type === 'gpu') return extra?.steps ?? 1;
     return 1;
   }
 
   const door = (n, kind) => {
+    if (kind === 'live' && n.type === 'client' && near(n, 'socket').length) return near(n, 'socket');
     for (const type of kind === 'static' && n.type === 'client' ? ['cdn', 'waf', 'lb', 'app'] : kind === 'static' && n.type === 'cdn' ? ['storage', 'waf', 'lb', 'app'] : n.type === 'client' ? ['waf', 'lb', 'app', 'cdn'] : ['waf', 'lb', 'app']) {
       const found = near(n, type).filter((m) => !(n.type === 'waf' && m.type === 'waf'));
       if (found.length) return found;
@@ -95,7 +97,19 @@ function walker(net, state, flags, sink, rec) {
   };
 
   const HANDLERS = {
-    client: (n, kind, rate) => call(n, door(n, kind), kind, rate, false),
+    client: (n, kind, rate) => { const to = door(n, kind); return call(n, to, kind, rate, to[0]?.type === 'socket'); }, // live clients reconnect by themselves
+    socket: (n, kind, rate) => {
+      const all = net.nodes.filter((m) => m.type === 'socket' && !down(m) && near(m, 'client').length);
+      const total = all.reduce((sum, m) => sum + m.cfg.copies, 0), hub = near(n, 'pubsub').filter((p) => near(p, 'app').length);
+      const from = hub.length ? hub : near(n, 'app');
+      if (!from.length) return fail('Not connected to anything that sends messages');
+      const source = call(n, from, kind, rate, true, { pushed: true });
+      if (hub.length || total < 2) { say('Pushed to the user at once'); return source; }
+      const found = share(1 / total);
+      say(found ? 'Pushed to the user at once' : 'The user is connected to another copy');
+      return { ok: source.ok * found, ms: source.ms };
+    },
+    pubsub: (n, kind, rate, extra) => call(n, near(n, 'app'), kind, rate, true, extra),
     cdn: (n, kind, rate) => {
       if (kind !== 'static') return call(n, door(n, kind), kind, rate, false);
       const miss = share(0.05);
@@ -111,10 +125,20 @@ function walker(net, state, flags, sink, rec) {
       return call(n, near(n, 'lb').length ? near(n, 'lb') : near(n, 'app'), kind, rate * pass, false);
     },
     lb: (n, kind, rate) => { say('Picking a healthy server'); return call(n, near(n, 'app'), kind, rate); },
-    app: (n, kind, rate) => {
+    app: (n, kind, rate, extra) => {
       if (kind === 'static') { say('Sending the file itself'); return { ok: 1, ms: 40 }; }
       if (kind === 'read' || kind === 'bot') return readData(n, rate);
       if (kind === 'write') return writeData(n, rate);
+      if (kind === 'search') {
+        const index = near(n, 'search').filter((i) => near(i, 'db').length);
+        if (index.some((i) => !down(i))) { const r = call(n, index, kind, rate); say('Found in the index'); return r; }
+        const r = scan(n, rate); say('Scanned the whole table'); return r;
+      }
+      if (kind === 'live') {
+        if (extra?.pushed) return { ok: 1, ms: 0 };
+        say('No live connection, so the app keeps asking');
+        const r = readData(n, rate); return { ok: r.ok, ms: r.ms + 2500 };
+      }
       const agents = near(n, 'agent');
       if (agents.length) return call(n, agents, kind, rate, true, { app: n });
       say(kind === 'act' ? 'No agent runtime, it can only reply' : '');
@@ -125,7 +149,6 @@ function walker(net, state, flags, sink, rec) {
       const models = near(n, 'llm', 'gpu');
       const alive = models.filter((m) => !down(m));
       if (!alive.length) { if (rec && models[0]) visit(n, models[0], kind, rate, extra); return fail(); }
-      sink.demand(n, rate * extra.steps); // so every kind of AI traffic shares the same limit
       const strength = (m) => (m.type === 'gpu' ? 0.7 : MODEL.quality[m.cfg.size]);
       if (n.cfg.mode === 1 && alive.length > 1) {
         const order = [...alive].sort((a, b) => strength(a) - strength(b));
@@ -135,19 +158,8 @@ function walker(net, state, flags, sink, rec) {
         const b = easy < 1 ? visit(n, high, kind, rate * (1 - easy), extra) : { ok: 0, ms: 0, quality: 0 };
         return { ok: a.ok * easy + b.ok * (1 - easy), ms: a.ms * easy + b.ms * (1 - easy), quality: a.quality * easy + b.quality * (1 - easy) };
       }
-      // Failover: fill the first model, spill what it cannot take to the next.
-      let left = 1; const sum = { ok: 0, ms: 0, quality: 0 };
-      for (const m of models) {
-        if (down(m) || left <= 0.001) continue;
-        const fits = Math.min(left, (capacityOf(m) * 0.9) / Math.max(state.demand?.[n.id] ?? 0, 1e-6));
-        if (rec && m !== alive.at(-1) && rec.random() > fits / left) { left -= fits; continue; }
-        const part = rec ? 1 : m === alive.at(-1) ? left : fits;
-        const r = visit(n, m, kind, rate * part, extra);
-        sum.ok += r.ok * part; sum.ms += r.ms * part; sum.quality += r.quality * part;
-        if (rec) return r;
-        left -= part;
-      }
-      return sum;
+      say(alive.length < models.length ? 'One model is down, using another' : 'Sharing calls between the models');
+      return call(n, alive, kind, rate, true, extra);
     },
     llm: (n, kind, rate, { tokens, easy }) => {
       sink.tokens(rate * tokens * MODEL.price[n.cfg.size]);
@@ -178,6 +190,13 @@ function walker(net, state, flags, sink, rec) {
     const b = toCopies < 1 ? call(app, primary, 'read', rate * miss * (1 - toCopies)) : { ok: 0, ms: 0 };
     const ok = a.ok * toCopies + b.ok * (1 - toCopies);
     return { ok: 1 - miss + miss * ok, ms: ms + miss * (a.ms * toCopies + b.ms * (1 - toCopies)) };
+  }
+
+  /** Text search without an index: heavy, and the cache cannot help. */
+  function scan(app, rate) {
+    const copies = near(app, 'replica').filter((r) => !down(r) && near(r, 'db').length);
+    const targets = copies.length ? copies : near(app, 'db');
+    return targets.length ? call(app, targets, 'search', rate) : fail('No database');
   }
 
   /** The primary, or a connected replica promoted in its place. */
@@ -247,28 +266,25 @@ function walker(net, state, flags, sink, rec) {
   return { visit };
 }
 
-const nothing = { wire() {}, load() {}, tokens() {}, demand() {} };
+const nothing = { wire() {}, load() {}, tokens() {} };
 const entry = (net) => net.nodes.find((n) => n.type === 'client');
 
 /** Advance the whole network by one minute. `traffic` is requests a second by kind. */
 export function step(net, traffic, state = freshState(), flags = {}) {
-  let result, loads, wires, tokens, demand = state.demand ?? {}, util = { ...state.util };
+  let result, loads, wires, tokens, util = { ...state.util };
   const kinds = Object.keys(KINDS).filter((k) => traffic[k] > 0);
   const start = entry(net), { near } = indexOf(net);
   // Load depends on what survives upstream, so repeat until it settles.
   for (let round = 0; round < 7; round++) {
     loads = {}; wires = {}; tokens = 0; result = {};
-    const asked = {};
     const sink = {
       wire: (a, b, r) => { if (a) { const key = [a.id, b.id].sort().join('|'); wires[key] = (wires[key] ?? 0) + r; } },
       load: (n, units) => { loads[n.id] = (loads[n.id] ?? 0) + units; },
       tokens: (t) => { tokens += t; },
-      demand: (n, units) => { asked[n.id] = (asked[n.id] ?? 0) + units; },
     };
     for (const id in state.drain) loads[id] = (loads[id] ?? 0) + state.drain[id]; // workers writing
-    const walk = walker(net, { ...state, util, demand }, flags, sink);
+    const walk = walker(net, { ...state, util }, flags, sink);
     for (const k of kinds) result[k] = start ? walk.visit(null, start, k, traffic[k]) : { ok: 0, ms: 0, quality: 0 };
-    demand = asked;
     for (const n of net.nodes) {
       const fresh = n.type === 'client' ? 0 : (loads[n.id] ?? 0) / capacityOf(n);
       util[n.id] = round ? (util[n.id] ?? 0) * 0.35 + fresh * 0.65 : fresh;
@@ -308,7 +324,7 @@ export function step(net, traffic, state = freshState(), flags = {}) {
     aiMs: questions ? smart.reduce((s, k) => s + traffic[k] * result[k].ms, 0) / questions : 0,
     quality: questions ? smart.reduce((s, k) => s + traffic[k] * result[k].quality * result[k].ok, 0) / questions : null,
     cost: net.nodes.reduce((s, n) => s + costOf(n), 0) + tokens * TOKEN_PRICE, tokenCost: tokens * TOKEN_PRICE,
-    state: { util, warm, backlog, drain, demand },
+    state: { util, warm, backlog, drain },
   };
 }
 
@@ -351,10 +367,14 @@ export function lint(net) {
   const add = (n, text) => list.push({ id: n.id, text });
   for (const n of net.nodes) {
     const has = (...types) => near(n, ...types).length > 0;
-    if (n.type === 'client') { if (!has('cdn', 'waf', 'lb', 'app')) add(n, 'Users are not connected to anything yet.'); continue; }
+    if (n.type === 'client') { if (!has('cdn', 'waf', 'lb', 'app', 'socket')) add(n, 'Users are not connected to anything yet.'); continue; }
     if (!net.wires.some((w) => w.includes(n.id))) { add(n, 'Not cabled to anything.'); continue; }
     if (['cdn', 'waf'].includes(n.type) && !has('lb', 'app', 'storage', 'waf')) add(n, 'Nothing behind it to forward requests to.');
     if (n.type === 'lb' && !has('app')) add(n, 'Has no app servers to choose from.');
+    if (n.type === 'search' && !has('db')) add(n, 'Cable it to the database, or it has nothing to search.');
+    if (n.type === 'socket' && !has('app', 'pubsub')) add(n, 'Connect it to an app server or pub/sub, where messages come from.');
+    if (n.type === 'socket' && !has('pubsub') && net.nodes.filter((m) => m.type === 'socket').reduce((t, m) => t + m.cfg.copies, 0) > 1) add(n, 'Several gateways need pub/sub between them and the app.');
+    if (n.type === 'pubsub' && !has('app')) add(n, 'No app server is publishing to it.');
     if (n.type === 'replica' && !has('db')) add(n, 'Cable it to a database, or it has no data.');
     if (n.type === 'queue' && !has('worker')) add(n, 'Nobody is taking jobs out. Add a worker.');
     if (n.type === 'worker' && !has('db')) add(n, 'Has no database to write to.');

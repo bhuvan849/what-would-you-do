@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEVICES, canLink } from '../src/build/devices.js';
 import { KINDS, lint, settle, step, trace, weakPoints } from '../src/build/network.js';
-import { LEVELS, TEMPLATES, make } from '../src/build/levels.js';
+import { CHAPTERS, LEVELS, TEMPLATES, make } from '../src/build/levels.js';
 
 const run = (net, traffic, flags) => settle(net, traffic, flags).last;
 const passes = (l, net) => {
   const { last, worst } = settle(net, l.traffic, l.flags, l.minutes, l.wave), g = l.goals;
-  return worst.ok >= g.ok && (last.quality ?? 0) >= (g.quality ?? 0) && (!g.aiMs || last.aiMs <= g.aiMs) && last.cost <= (g.cost ?? Infinity) && (!g.chaos || !weakPoints(net, l.traffic, l.flags).length);
+  return worst.ok >= g.ok && (last.quality ?? 0) >= (g.quality ?? 0) && (!g.aiMs || last.aiMs <= g.aiMs) && (!g.live || (last.kinds.live.ok && last.kinds.live.ms <= g.live)) && last.cost <= (g.cost ?? Infinity) && (!g.chaos || !weakPoints(net, l.traffic, l.flags).length);
 };
 
 for (const l of LEVELS) test(`build level "${l.name}": broken at first, and its solution works cleanly`, () => {
@@ -69,7 +69,7 @@ test('own GPUs beat the token bill at high volume, not at low volume', () => {
 });
 
 test('traces follow real cables and agree with the simulation', () => {
-  for (const { net, traffic } of TEMPLATES) {
+  for (const { net, traffic } of [...TEMPLATES, ...['group', 'search', 'track', 'super'].map((id) => { const l = LEVELS.find((x) => x.id === id); return { net: l.solution, traffic: l.traffic }; })]) {
     const live = settle(net, traffic).last;
     for (const kind of Object.keys(KINDS).filter((k) => traffic[k])) {
       let good = 0;
@@ -95,4 +95,26 @@ test('any random wiring runs without errors and stays in range', () => {
     for (const kind of Object.keys(KINDS)) trace(net, kind, r.state, {});
     lint(net);
   }
+});
+
+test('the level map lists every level once, in playing order', () => {
+  assert.deepEqual(CHAPTERS.flatMap((c) => c.levels), LEVELS.map((l) => l.id));
+});
+
+test('live messages: polling is slow and heavy, gateways are fast, and several need pub/sub', () => {
+  const poll = run(make('client app db', 'client-app app-db', { app: { copies: 2 } }), { live: 100 });
+  assert.ok(poll.kinds.live.ms > 2000 && poll.util.app > 0.7);
+  const push = run(make('client socket app', 'client-socket socket-app'), { live: 100 });
+  assert.ok(push.kinds.live.ms < 100 && push.util.app < 0.05);
+  const pair = { socket: { copies: 2 } };
+  assert.equal(run(make('client socket app', 'client-socket socket-app', pair), { live: 100 }).ok, 0.5);
+  assert.equal(run(make('client socket pubsub app', 'client-socket socket-pubsub pubsub-app', pair), { live: 100 }).ok, 1);
+});
+
+test('a search index needs a cable to the database, and takes the load off it', () => {
+  const base = run(make('client app db', 'client-app app-db'), { search: 10 });
+  const loose = run(make('client app db search', 'client-app app-db,search'), { search: 10 });
+  const synced = run(make('client app db search', 'client-app app-db,search search-db'), { search: 10 });
+  assert.equal(base.util.db, loose.util.db);
+  assert.equal(synced.util.db, 0);
 });

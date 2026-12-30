@@ -16,12 +16,13 @@ export function createBoard(canvas, on) {
   const shown = new Map();        // smoothed position and fill per device
   let dots = [], colours = {}, drag = null, dropType = null, dropAt = null, follow = null;
   const fingers = new Map();
+  let top = 56, bottom = 0; // parts of the canvas covered by the toolbar and the sheet
 
   const probe = document.createElement('i');
   probe.hidden = true;
   canvas.after(probe);
   function readColours() {
-    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'fill']) {
+    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'fill', 'on', 'edge', 'compute', 'data', 'models', 'ai']) {
       probe.style.color = `var(--${name})`;
       colours[name] = getComputedStyle(probe).color.match(/[\d.]+/g).slice(0, 3).map(Number);
     }
@@ -52,16 +53,26 @@ export function createBoard(canvas, on) {
     if (!width) return;
     const xs = net.nodes.map((n) => n.x), ys = net.nodes.map((n) => n.y);
     if (!xs.length) { xs.push(0); ys.push(0); }
-    const w = Math.max(...xs) - Math.min(...xs) + 130, h = Math.max(...ys) - Math.min(...ys) + 130;
-    goal.k = Math.max(0.3, Math.min(1.25, width / w, (height - 44) / h)); // 44 px for the toolbar
+    const w = Math.max(...xs) - Math.min(...xs) + 118, h = Math.max(...ys) - Math.min(...ys) + 112, room = Math.max(120, height - top - bottom);
+    goal.k = Math.max(0.3, Math.min(1.2, width / w, room / h));
     goal.x = width / 2 - ((Math.max(...xs) + Math.min(...xs)) / 2) * goal.k;
-    goal.y = height / 2 + 22 - ((Math.max(...ys) + Math.min(...ys)) / 2 + 8) * goal.k;
+    goal.y = top + room / 2 - ((Math.max(...ys) + Math.min(...ys)) / 2 + 12) * goal.k;
     if (now || still.matches) Object.assign(view, goal);
   }
   function zoom(factor, cx = width / 2, cy = height / 2, now) {
     const k = Math.max(0.3, Math.min(2.2, goal.k * factor)), f = k / goal.k;
     goal.x = cx - (cx - goal.x) * f; goal.y = cy - (cy - goal.y) * f; goal.k = k;
     if (now) Object.assign(view, goal);
+  }
+
+  /** Cables are gentle S-curves, the same seen from either end. */
+  function bend(p, q) {
+    const dx = q[0] - p[0], dy = q[1] - p[1];
+    return Math.abs(dx) > Math.abs(dy) * 0.3 ? [[p[0] + dx * 0.45, p[1]], [q[0] - dx * 0.45, q[1]]] : [[p[0] + 34, p[1] + dy * 0.3], [q[0] + 34, q[1] - dy * 0.3]];
+  }
+  function onCable(p, q, t) {
+    const [c, d] = bend(p, q), u = 1 - t;
+    return [0, 1].map((i) => u * u * u * p[i] + 3 * u * u * t * c[i] + 3 * u * t * t * d[i] + t * t * t * q[i]);
   }
 
   function hitNode(x, y, touch) {
@@ -77,13 +88,14 @@ export function createBoard(canvas, on) {
   }
   function hitWire(x, y) {
     const [wx, wy] = toWorld(x, y);
-    let best = null, near = 10 / view.k;
+    let best = null, near = 13 / view.k;
     for (const w of net.wires) {
       const a = node(w[0]), b = node(w[1]);
       if (!a || !b) continue;
-      const dx = b.x - a.x, dy = b.y - a.y, t = Math.max(0, Math.min(1, ((wx - a.x) * dx + (wy - a.y) * dy) / (dx * dx + dy * dy || 1)));
-      const d = Math.hypot(wx - a.x - dx * t, wy - a.y - dy * t);
-      if (d < near) { near = d; best = w; }
+      for (let t = 0.06; t < 0.95; t += 0.04) {
+        const [cx, cy] = onCable([a.x, a.y], [b.x, b.y], t), d = Math.hypot(wx - cx, wy - cy);
+        if (d < near) { near = d; best = w; }
+      }
     }
     return best;
   }
@@ -132,40 +144,51 @@ export function createBoard(canvas, on) {
   const loadColour = (u) => (u < 0.7 ? colours.accent : u < 0.95 ? mix(colours.accent, colours.warn, (u - 0.7) / 0.25) : mix(colours.warn, colours.bad, Math.min(1, (u - 0.95) / 0.08)));
 
   function drawNode(n) {
-    const s = shown.get(n.id), d = DEVICES[n.type], half = SIZE / 2, dead = n.off, u = s.load;
-    const target = (linking && linking !== n.id && canLink(node(linking)?.type, n.type)) || (drag?.kind === 'wire' && drag.from !== n.id && canLink(node(drag.from)?.type, n.type));
-    ctx.globalAlpha = s.alpha * (dead ? 0.55 : 1);
-    ctx.beginPath(); ctx.roundRect(s.x - half, s.y - half, SIZE, SIZE, 14);
-    ctx.fillStyle = css(colours.bg); ctx.fill();
-    if (!dead && n.type !== 'client') {
-      ctx.save(); ctx.clip();
-      const level = Math.min(1, u) * SIZE;
-      ctx.fillStyle = css(loadColour(u), 0.2); ctx.fillRect(s.x - half, s.y + half - level, SIZE, level);
-      ctx.restore();
-    }
-    if (target) { ctx.save(); ctx.strokeStyle = css(colours.accent, 0.35); ctx.lineWidth = 8; ctx.stroke(); ctx.restore(); }
-    ctx.strokeStyle = css(selected === n.id ? colours.accent : dead ? colours.soft : u > 0.7 ? loadColour(u) : colours.ink);
-    ctx.lineWidth = selected === n.id ? 2.5 : 1.4;
-    if (dead) ctx.setLineDash([4, 4]);
-    ctx.stroke(); ctx.setLineDash([]);
-    ctx.save(); ctx.translate(s.x - 12, s.y - 12); ctx.strokeStyle = css(dead ? colours.soft : colours.ink); ctx.lineWidth = 1.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(paths[n.type]); ctx.restore();
+    const s = shown.get(n.id), d = DEVICES[n.type], half = SIZE / 2, dead = n.off, u = s.load, picked = selected === n.id;
+    const source = linking ?? (drag?.kind === 'wire' ? drag.from : null);
+    const target = source && source !== n.id && canLink(node(source)?.type, n.type);
+    const joined = target && net.wires.some((w) => w.includes(source) && w.includes(n.id));
+    const size = SIZE * (0.7 + 0.3 * s.alpha), r = size / 2;
+    ctx.globalAlpha = s.alpha * (source && !target && source !== n.id ? 0.3 : 1);
 
-    // Status light: red for down or failing, amber for a wiring problem or strain.
-    if (n.type !== 'client' || problems.has(n.id)) {
-      ctx.beginPath(); ctx.arc(s.x + half - 7, s.y - half + 7, 4, 0, 7);
-      ctx.fillStyle = css(dead || u > 1 ? colours.bad : problems.has(n.id) || u > 0.85 ? colours.warn : colours.accent); ctx.fill();
+    // Tile, tinted by what kind of device it is.
+    const tint = colours[n.type === 'client' ? 'compute' : d.group.toLowerCase()];
+    ctx.beginPath(); ctx.roundRect(s.x - r, s.y - r, size, size, 15);
+    ctx.fillStyle = css(colours.bg); ctx.fill();
+    ctx.fillStyle = css(dead ? colours.line : tint, dead ? 0.4 : 0.13); ctx.fill();
+    if (target || picked) { ctx.strokeStyle = css(colours.accent, target && !joined ? 0.28 : 0.18); ctx.lineWidth = 9; ctx.stroke(); }
+    const trouble = !dead && u > 1;
+    ctx.strokeStyle = css(picked || target ? colours.accent : trouble ? colours.bad : dead ? colours.soft : tint, picked || target || trouble ? 1 : 0.45);
+    ctx.lineWidth = picked || trouble ? 2.2 : 1.3;
+    if (dead || (target && !joined)) ctx.setLineDash([4, 4]); // dashed means: not connected yet
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.save(); ctx.translate(s.x - 13, s.y - 16); ctx.scale(1.08, 1.08); ctx.strokeStyle = css(dead ? colours.soft : tint); ctx.lineWidth = 1.65; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(paths[n.type]); ctx.restore();
+
+    // Load bar along the bottom of the tile.
+    if (n.type !== 'client' && !dead) {
+      const w = size - 20, fill = Math.max(0, Math.min(1, u)) * w;
+      ctx.beginPath(); ctx.roundRect(s.x - w / 2, s.y + r - 10, w, 4, 2); ctx.fillStyle = css(tint, 0.2); ctx.fill();
+      if (fill > 1) { ctx.beginPath(); ctx.roundRect(s.x - w / 2, s.y + r - 10, fill, 4, 2); ctx.fillStyle = css(u < 0.7 ? tint : loadColour(u)); ctx.fill(); }
     }
+    // Badge: number of copies, or a warning.
+    const badge = problems.has(n.id) && !dead ? '!' : (n.cfg.copies ?? 1) > 1 ? `×${n.cfg.copies}` : '';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
-    const write = (text, y, weight, colour, size) => { ctx.font = `${weight} ${size}px Geist, system-ui, sans-serif`; ctx.lineWidth = 4; ctx.strokeStyle = css(colours.bg); ctx.strokeText(text, s.x, y); ctx.fillStyle = css(colour); ctx.fillText(text, s.x, y); };
-    const more = (n.cfg.copies ?? 1) > 1 ? ` ×${n.cfg.copies}` : '';
-    const small = view.k < 0.62 ? 15 : 12;
-    write(d.name + more, s.y + half + 11, 500, colours.ink, small);
-    if (view.k >= 0.55 && n.type !== 'client' && !problems.has(n.id)) write(dead ? 'off' : n.type === 'queue' ? `${Math.round(live?.state.backlog[n.id] ?? 0).toLocaleString('en-IN')} waiting` : `${Math.round(u * 100)}%`, s.y + half + 26, 400, u > 1 ? colours.bad : colours.soft, 11);
+    if (badge) {
+      const w = badge === '!' ? 18 : 26;
+      ctx.beginPath(); ctx.roundRect(s.x + r - w + 7, s.y - r - 7, w, 18, 9); ctx.fillStyle = css(badge === '!' ? colours.warn : colours.ink); ctx.fill();
+      ctx.font = '600 12px Geist, system-ui, sans-serif'; ctx.fillStyle = css(colours.bg); ctx.fillText(badge, s.x + r - w / 2 + 7, s.y - r + 2.5);
+    }
+    // Labels keep a readable size on screen, however far you zoom out.
+    const px = Math.max(12, 11 / view.k), write = (text, y, weight, colour, fs) => { ctx.font = `${weight} ${fs}px Geist, system-ui, sans-serif`; ctx.lineWidth = 4; ctx.strokeStyle = css(colours.bg); ctx.strokeText(text, s.x, y); ctx.fillStyle = css(colour); ctx.fillText(text, s.x, y); };
+    write(view.k < 0.75 ? d.short ?? d.name : d.name, s.y + half + px * 0.95, 500, picked ? colours.accent : colours.ink, px);
+    const waiting = n.type === 'queue' ? Math.round(live?.state.backlog[n.id] ?? 0) : 0;
+    const status = dead ? 'off' : waiting ? `${waiting.toLocaleString('en-IN')} waiting` : u > 0.7 ? `${Math.round(u * 100)}%` : '';
+    if (status && view.k > 0.5) write(status, s.y + half + px * 2.15, 600, dead ? colours.soft : loadColour(waiting ? 0 : u), px);
     ctx.globalAlpha = 1;
-    if (selected === n.id && !linking) {
-      ctx.beginPath(); ctx.arc(s.x + half + 13, s.y, 9, 0, 7); ctx.fillStyle = css(colours.accent); ctx.fill();
-      ctx.beginPath(); ctx.moveTo(s.x + half + 9, s.y); ctx.lineTo(s.x + half + 17, s.y); ctx.moveTo(s.x + half + 13, s.y - 4); ctx.lineTo(s.x + half + 13, s.y + 4);
-      ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 2; ctx.stroke();
+    if (picked && !linking) {
+      ctx.beginPath(); ctx.arc(s.x + half + 14, s.y, 10, 0, 7); ctx.fillStyle = css(colours.accent); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(s.x + half + 9.5, s.y); ctx.lineTo(s.x + half + 18.5, s.y); ctx.moveTo(s.x + half + 14, s.y - 4.500); ctx.lineTo(s.x + half + 14, s.y + 4.500);
+      ctx.strokeStyle = css(colours.on); ctx.lineWidth = 2; ctx.stroke();
     }
   }
 
@@ -191,8 +214,9 @@ export function createBoard(canvas, on) {
       const p = spot(a), q = spot(b), key = [a, b].sort().join('|');
       if (!p || !q) continue;
       const bad = badWires.has(key), rate = live?.wires[key] ?? 0, picked = Array.isArray(selected) && selected.join('|') === [a, b].join('|');
-      ctx.beginPath(); ctx.moveTo(...p); ctx.lineTo(...q);
-      ctx.strokeStyle = css(picked ? colours.accent : bad ? colours.warn : rate > 0 ? colours.soft : colours.line, picked || bad ? 1 : 0.75);
+      const [c, d] = bend(p, q);
+      ctx.beginPath(); ctx.moveTo(...p); ctx.bezierCurveTo(...c, ...d, ...q);
+      ctx.strokeStyle = css(picked ? colours.accent : bad ? colours.warn : rate > 0 ? colours.soft : colours.line, picked || bad ? 1 : rate > 0 ? 0.5 : 0.9);
       ctx.lineWidth = picked ? 3 : 1.2 + Math.min(2.2, Math.log10(1 + rate) * 0.7);
       if (bad) ctx.setLineDash([5, 5]);
       ctx.stroke(); ctx.setLineDash([]);
@@ -209,7 +233,7 @@ export function createBoard(canvas, on) {
       if (!p || !q) return false;
       const f = d.t - i, ease = f * f * (3 - 2 * f), end = d.hops.length - d.t;
       ctx.globalAlpha = Math.min(1, end * 4, d.t * 6 + 0.2);
-      ctx.beginPath(); ctx.arc(p[0] + (q[0] - p[0]) * ease, p[1] + (q[1] - p[1]) * ease, d.ai ? 4 : 3, 0, 7);
+      ctx.beginPath(); ctx.arc(...onCable(p, q, ease), (d.ai ? 4 : 3) / Math.max(0.7, Math.min(1, view.k)), 0, 7);
       ctx.fillStyle = css(d.fail && i >= d.hops.length - 1 ? colours.bad : d.bot ? colours.soft : colours.accent); ctx.fill();
       if (d.ai) { ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 1.5; ctx.stroke(); }
       ctx.globalAlpha = 1;
@@ -220,7 +244,7 @@ export function createBoard(canvas, on) {
       follow.t = Math.min(1, follow.t + dt * 1.9);
       const p = spot(follow.from), q = spot(follow.to), f = still.matches ? 1 : follow.t * follow.t * (3 - 2 * follow.t);
       if (p && q) {
-        const x = p[0] + (q[0] - p[0]) * f, y = p[1] + (q[1] - p[1]) * f - 6;
+        const [x, y0] = onCable(p, q, f), y = y0 - 6;
         ctx.beginPath(); ctx.roundRect(x - 15, y - 10, 30, 21, 5); ctx.fillStyle = css(follow.fail && f > 0.95 ? colours.bad : colours.accent); ctx.fill();
         ctx.beginPath(); ctx.moveTo(x - 12, y - 6); ctx.lineTo(x, y + 2); ctx.lineTo(x + 12, y - 6); ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 1.8; ctx.stroke();
       }
@@ -248,8 +272,18 @@ export function createBoard(canvas, on) {
     clear() { dots = []; },
     follow(event) { follow = event && { ...event, t: 0 }; },
     ghost(type, x, y) { dropType = type; const b = canvas.getBoundingClientRect(); dropAt = type ? [x - b.left, y - b.top] : null; return type && x > b.left && x < b.right && y > b.top && y < b.bottom; },
-    aspect() { const b = canvas.getBoundingClientRect(); return b.height ? b.width / b.height : 1.7; },
-    centre() { return toWorld(width / 2, height / 2); },
+    aspect() { const b = canvas.getBoundingClientRect(); return b.height ? b.width / Math.max(120, b.height - top - bottom) : 1.7; },
+    centre() { return toWorld(width / 2, top + (height - top - bottom) / 2); },
+    /** Tell the board how much of it the bottom sheet covers. */
+    inset(px) { bottom = px; },
+    /** Slide the view just enough to bring a device out from under the controls. */
+    reveal(id) {
+      const n = node(id);
+      if (!n) return;
+      const x = n.x * goal.k + goal.x, y = n.y * goal.k + goal.y, low = height - bottom - 110;
+      goal.x += x < 50 ? 50 - x : x > width - 60 ? width - 60 - x : 0;
+      goal.y += y > low ? low - y : y < top + 34 ? top + 34 - y : 0;
+    },
     start() { readColours(); resize(); if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } },
     stop() { running = false; width = 0; },
   };

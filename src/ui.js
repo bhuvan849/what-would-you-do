@@ -8,8 +8,8 @@ import { LEVELS, STARTS, WEEKS, WORLDS, buildEvents, companyValue, fairSeed, lev
 import { createDiagram } from './diagram.js';
 import { morphChart, setProgress, slowestOf, weekChart } from './chart.js';
 import { clock, diagnosis, incidentLog } from './story.js';
-import { buildProgress, closeBuild, nextLevel, openBuild } from './build/build.js';
-import { LEVELS as BUILD_LEVELS } from './build/levels.js';
+import { buildProgress, closeBuild, levelState, nextLevel, openBuild } from './build/build.js';
+import { CHAPTERS as BUILD_CHAPTERS, LEVELS as BUILD_LEVELS } from './build/levels.js';
 import { CHAPTERS, COACH, practiceEvents, practiceState, testLoad, tryLesson } from './tutorial.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -18,7 +18,7 @@ const stage = $('#stage'), panel = $('#panel'), bar = $('#bar'), stats = $('#sta
 const calmMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const diagram = createDiagram($('#diagram'));
 const KEY = 'uptime-street-2';
-const FRESH = { screen: 'home', worldId: 'food', startId: 'lean', levelId: 'senior', state: null, plan: null, before: null, trial: null, history: [], chapter: 0, lesson: 0, attempt: null, slider: 1, done: {}, coach: 0, buildId: 'first' };
+const FRESH = { screen: 'builds', worldId: 'food', startId: 'lean', levelId: 'senior', state: null, plan: null, before: null, trial: null, history: [], chapter: 0, lesson: 0, attempt: null, slider: 1, done: {}, coach: 0, buildId: 'first' };
 const SCREENS = { home, builds, build, lessons, learn, plan, report, end };
 
 let game = { ...FRESH };
@@ -60,7 +60,8 @@ function go(screen, change = {}) {
   session += 1;
   game = { ...game, ...change, screen };
   save();
-  $('#quit').hidden = screen === 'home';
+  $('#quit').hidden = MENUS.includes(screen);
+  document.body.classList.toggle('menu', MENUS.includes(screen));
   $('#coach').hidden = true;
   closeBuild();
   const draw = () => {
@@ -98,6 +99,11 @@ function describe(world, r) {
 }
 
 // ---------- Home ----------
+const MENUS = ['builds', 'lessons', 'home'];
+/** The three ways to play, shown at the top of each menu screen. */
+const modes = (active) => `<nav class="modes" aria-label="Ways to play">${[['lessons', 'Learn'], ['builds', 'Build'], ['home', 'Company']].map(([id, name]) => `<button data-mode="${id}" ${id === active ? 'aria-current="page"' : ''}>${name}</button>`).join('')}</nav>`;
+document.addEventListener('click', ({ target }) => { const id = target.closest('[data-mode]')?.dataset.mode; if (id && id !== game.screen) go(id === 'sandbox' ? 'build' : id, id === 'sandbox' ? { buildId: 'sandbox' } : {}); });
+
 const DEMOS = [{}, { servers: 2, lb: 1 }, { servers: 4, lb: 2, cache: 1, cdn: 1 }, { servers: 6, lb: 2, cache: 2, cdn: 1, db: 3, replicas: 2, queue: 1, limiter: 1, context: 1 }];
 function home() {
   showStats(null);
@@ -114,12 +120,10 @@ function home() {
     timer = setTimeout(demo, 3200);
   };
 
-  panel.innerHTML = `<div><h2>Can your architecture survive eight weeks?</h2>
+  panel.innerHTML = `${modes('home')}<div><h2>Can your architecture survive eight weeks?</h2>
     <p class="lead">Read the news, change the system, then watch the week play out hour by hour. Crashes cost trust. Overbuilding costs the company.</p>
     </div>
-    <button class="learncard" id="learn"><b>${Object.keys(game.done).length >= TOTAL ? 'Review the lessons' : Object.keys(game.done).length ? 'Continue learning' : 'New here? Learn by fixing broken systems'}</b><span>${lessonCount()}</span><i style="width:${(Object.keys(game.done).length / TOTAL) * 100}%"></i></button>
-    <div class="stack"><h3>Build it yourself</h3><div class="worlds"><button class="world" data-mode="builds"><b>Build levels</b><span>Drag devices onto a board, cable them and fix real problems. Web and AI in one system.</span><em>${buildProgress()} of ${BUILD_LEVELS.length}</em></button><button class="world" data-mode="sandbox"><b>Sandbox</b><span>Every device, any traffic, no goals and no budget. Break things on purpose.</span><em>Open</em></button></div></div>
-    <div class="stack"><h3>Or run a company</h3><div class="worlds" role="radiogroup" aria-label="Company">${WORLDS.map((w) => `<button class="world" role="radio" data-world="${w.id}" aria-checked="${w.id === game.worldId}"><b>${w.name}</b><span>${w.line}</span><span class="mix">${Object.keys(w.kinds).map((k) => `<i style="flex:${w.mix[k]}"></i>`).join('')}</span></button>`).join('')}</div><p class="soft" id="mix"></p></div>
+    <div class="stack"><h3>Company</h3><div class="worlds" role="radiogroup" aria-label="Company">${WORLDS.map((w) => `<button class="world" role="radio" data-world="${w.id}" aria-checked="${w.id === game.worldId}"><b>${w.name}</b><span>${w.line}</span><span class="mix">${Object.keys(w.kinds).map((k) => `<i style="flex:${w.mix[k]}"></i>`).join('')}</span></button>`).join('')}</div><p class="soft" id="mix"></p></div>
     <div class="stack"><h3>Starting point</h3>${segment('start', STARTS.map((s) => s.name), STARTS.findIndex((s) => s.id === game.startId))}<p class="soft" id="startLine"></p></div>
     <div class="stack"><h3>Difficulty</h3>${segment('level', LEVELS.map((l) => l.name), LEVELS.findIndex((l) => l.id === game.levelId))}<p class="soft" id="levelLine"></p></div>`;
 
@@ -143,9 +147,6 @@ function home() {
   };
   panel.onclick = ({ target }) => {
     const world = target.closest('[data-world]'), option = target.closest('[data-seg] button');
-    if (target.closest('#learn')) return go('lessons');
-    const mode = target.closest('[data-mode]')?.dataset.mode;
-    if (mode) return mode === 'sandbox' ? go('build', { buildId: 'sandbox' }) : go('builds');
     if (world) {
       game.worldId = world.dataset.world;
       $$('.world').forEach((w) => w.setAttribute('aria-checked', w === world));
@@ -171,15 +172,19 @@ function builds() {
   const world = worldOf('support'), infra = setup({ servers: 4, lb: 2, cache: 1, limiter: 1, context: 1, model: 1, agent: 1, db: 2, replicas: 1 });
   diagram.set(world, infra, tick(world, infra, trafficFor(world, 60000)));
   caption.textContent = 'Web and AI, one system';
-  const done = JSON.parse(localStorageGet('uptime-street-build') ?? '{}').done ?? {};
-  panel.innerHTML = `<div><h2>Build levels</h2><p class="lead">Each level is a real situation with a working or broken system. Add devices, cable them, set them up, and meet the goals.</p></div>
-    <div class="worlds">${BUILD_LEVELS.map((l, i) => `<button class="world" data-level-id="${l.id}"><b>${i + 1}. ${l.name}</b><span>${l.tag}</span><em>${done[l.id] ? 'Done' : ''}</em></button>`).join('')}</div>`;
+  const next = nextLevel().id, total = buildProgress();
+  let number = 0;
+  const node = (id) => {
+    const l = BUILD_LEVELS.find((x) => x.id === id), got = levelState(id);
+    number += 1;
+    return `<li class="${got.done ? 'done' : ''} ${id === next && total < BUILD_LEVELS.length ? 'next' : ''}"><button data-level-id="${id}"><i>${got.done ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.500l4 4 8-9"/></svg>' : number}</i><b>${l.name}</b>${got.done ? `<span class="pins" aria-label="${got.lean ? 'Lean. ' : ''}${got.tough ? 'Tough.' : ''}"><u class="${got.lean ? 'on' : ''}">Lean</u><u class="${got.tough ? 'on' : ''}">Tough</u></span>` : id === next ? '<span class="soft">Next</span>' : '<span></span>'}</button></li>`;
+  };
+  panel.innerHTML = `${modes('builds')}<div><h2>Build it, then try to break it</h2><p class="lead">Put devices on a board, connect them, and send real traffic through. Web and AI in one system.</p></div>
+    <button class="learncard" data-mode="sandbox"><b>Sandbox</b><span>Every device, any traffic, no goals. Break things on purpose.</span></button>
+    <div class="map">${BUILD_CHAPTERS.map((c) => `<section><h3>${c.name}<em>${c.levels.filter((id) => levelState(id).done).length} of ${c.levels.length}</em></h3><p class="soft">${c.line}</p><ol>${c.levels.map(node).join('')}</ol></section>`).join('')}</div>`;
   panel.onclick = ({ target }) => { const b = target.closest('[data-level-id]'); if (b) go('build', { buildId: b.dataset.levelId }); };
-  setBar('<button class="text" id="leave">Back</button>', buildProgress() ? 'Next level' : 'Start', () => go('build', { buildId: nextLevel().id }), '<button class="text" id="sandbox">Sandbox</button>');
-  $('#leave').onclick = () => go('home');
-  $('#sandbox').onclick = () => go('build', { buildId: 'sandbox' });
+  setBar(`<b>${total} of ${BUILD_LEVELS.length}</b> levels solved`, total ? 'Next level' : 'Start building', () => go('build', { buildId: next }));
 }
-function localStorageGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
 function build() {
   showStats(null);
   panel.innerHTML = '<p></p>';
@@ -188,11 +193,6 @@ function build() {
 
 // ---------- Tutorial ----------
 const TOTAL = CHAPTERS.reduce((n, c) => n + c.lessons.length, 1); // plus the practice game
-function lessonCount() {
-  const n = Object.keys(game.done).length;
-  return n ? `${n} of ${TOTAL} done` : 'Short hands-on lessons, then a practice game with a coach';
-}
-
 function lessons() {
   showStats(null);
   const world = WORLDS[0], infra = setup({ servers: 3, lb: 2, cache: 1, cdn: 1, db: 2, replicas: 1 });
@@ -201,7 +201,7 @@ function lessons() {
   const card = (attrs, name, line, done, all) => `<button class="world" ${attrs}><b>${name}</b><span>${line}</span><em>${done === all ? 'Done' : `${done} of ${all}`}</em></button>`;
   const rows = CHAPTERS.map((c, i) => card(`data-chapter="${i}"`, c.name, c.line, c.lessons.filter((l) => game.done[l.id]).length, c.lessons.length));
   rows.splice(1, 0, card('data-practice', 'Practice game', 'Two real weeks with a coach beside you.', game.done.practice ? 1 : 0, 1));
-  panel.innerHTML = `<div><h2>Learn by fixing things</h2><p class="lead">Traffic and the practice game are enough to start playing. The rest prepares you for Senior and Principal.</p></div><div class="worlds">${rows.join('')}</div>`;
+  panel.innerHTML = `${modes('lessons')}<div><h2>Learn by fixing things</h2><p class="lead">Traffic and the practice game are enough to start playing. The rest prepares you for Senior and Principal.</p></div><div class="worlds">${rows.join('')}</div>`;
   const openChapter = (i) => {
     const next = CHAPTERS[i].lessons.findIndex((l) => !game.done[l.id]);
     startLesson(i, Math.max(0, next));
@@ -213,8 +213,7 @@ function lessons() {
   };
   const unfinished = CHAPTERS.findIndex((c) => c.lessons.some((l) => !game.done[l.id]));
   const practiceNext = !game.done.practice && unfinished !== 0;
-  setBar('<button class="text" id="leave">Back to the game</button>', practiceNext ? 'Start practice game' : Object.keys(game.done).length ? 'Next lesson' : 'Start', () => (practiceNext ? startPractice() : openChapter(Math.max(0, unfinished))));
-  $('#leave').onclick = () => go('home');
+  setBar(`<b>${Object.keys(game.done).length} of ${TOTAL}</b> lessons done`, practiceNext ? 'Start practice game' : Object.keys(game.done).length ? 'Next lesson' : 'Start', () => (practiceNext ? startPractice() : openChapter(Math.max(0, unfinished))));
 }
 const startLesson = (chapter, lesson) => go('learn', { chapter, lesson, attempt: { ...CHAPTERS[chapter].lessons[lesson].infra }, slider: 1 });
 function startPractice() {
@@ -622,13 +621,13 @@ guide.innerHTML = `<div class="top"><h2>Guide</h2><button class="text" id="close
 $('#help').onclick = () => guide.showModal();
 $('#close').onclick = () => guide.close();
 guide.onclick = (e) => e.target === guide && guide.close();
-$('#quit').onclick = () => go(game.screen === 'build' && game.buildId !== 'sandbox' ? 'builds' : game.screen === 'learn' || game.state?.practice ? 'lessons' : 'home', game.state?.practice ? { state: null, plan: null } : {});
+$('#quit').onclick = () => go(game.screen === 'build' ? 'builds' : game.screen === 'learn' || game.state?.practice ? 'lessons' : 'home', game.state?.practice ? { state: null, plan: null } : {});
 
 function boot(live) {
   let saved = live;
   try { saved ??= JSON.parse(localStorage.getItem(KEY)); } catch { /* nothing saved */ }
   game = { ...FRESH, ...saved };
-  try { SCREENS[game.screen](); $('#quit').hidden = game.screen === 'home'; } catch { game = { ...FRESH }; home(); }
+  try { SCREENS[game.screen](); $('#quit').hidden = MENUS.includes(game.screen); document.body.classList.toggle('menu', MENUS.includes(game.screen)); } catch { game = { ...FRESH }; builds(); }
 }
 const hot = window.claude?.hot;
 hot?.snapshot?.(() => game);

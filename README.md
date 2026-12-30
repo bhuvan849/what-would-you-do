@@ -27,10 +27,10 @@ Opening `index.html` directly will not work, because browsers block modules on `
 
 `src/build/` is a second game on the same ideas: players draw the network themselves.
 
-- `devices.js`: 23 devices, their capacity, cost, settings, and what each can be cabled to.
+- `devices.js`: 26 devices, their capacity, cost, settings, and what each can be cabled to.
 - `network.js`: simulates any layout. `visit` walks a request through the cables, and is used both to spread load over all paths and to trace one request.
-- `levels.js`: 12 levels and their solutions. The tests play every solution.
-- `board.js`: the canvas (drag, cable, pan, zoom). `build.js`: tabs, undo, goals, sharing.
+- `levels.js`: 24 levels in six chapters, and their solutions. The tests play every solution.
+- `board.js`: the canvas (drag, cable, pan, zoom). `build.js`: tabs, the phone sheet, undo, goals, badges, sharing.
 
 To add a device, describe it in `devices.js`, then give it a handler in `network.js` if it forwards requests.
 
