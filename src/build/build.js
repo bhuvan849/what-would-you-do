@@ -1,0 +1,392 @@
+// The Build screen: board on one side, tabs on the other. Used by the levels
+// and by the sandbox. Rules live in network.js, drawing in board.js.
+
+import { DEVICES, GROUPS, canLink, capacityOf, costOf, newDevice } from './devices.js';
+import { KINDS, freshState, lint, settle, step, trace, weakPoints } from './network.js';
+import { LEVELS, TEMPLATES, arrange } from './levels.js';
+import { createBoard } from './board.js';
+
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const escape = (t) => String(t).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const rupees = (n) => (Math.abs(n) >= 99950 ? `₹${(n / 1e5).toFixed(2)}L` : `₹${(Math.round(n / 100) * 100).toLocaleString('en-IN')}`);
+const time = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
+const share = (x) => `${Math.floor(x * 100 + 1e-6)}%`;
+const icon = (type) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${DEVICES[type].icon}"/></svg>`;
+const KEY = 'uptime-street-build';
+const FLAGS = {
+  injection: ['Prompt injection', 'Users try to trick the model.'], docs: ['Documents changed', 'Old knowledge becomes wrong.'], outage: ['Provider A outage', 'Its models stop answering.'],
+};
+const LIMITS = { static: 5000, read: 3000, write: 400, ask: 150, act: 60, bot: 3000 };
+
+let store = { done: {}, boards: {} };
+try { store = { ...store, ...JSON.parse(localStorage.getItem(KEY)) }; } catch { /* nothing saved */ }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch { /* private mode */ } };
+export const buildProgress = () => LEVELS.filter((l) => store.done[l.id]).length;
+export const nextLevel = () => LEVELS.find((l) => !store.done[l.id]) ?? LEVELS[0];
+
+const root = $('#build');
+let board, s = null, timer, checker, toastTimer; // s = everything about the open board
+
+root.innerHTML = `<div class="boardwrap"><canvas id="board" aria-label="Network board. Use the Devices tab to add and select devices without a pointer."></canvas>
+    <div class="tools"><button id="b-undo" aria-label="Undo">Undo</button><button id="b-redo" aria-label="Redo">Redo</button><button id="b-tidy">Tidy up</button><button id="b-fit">Fit</button><button id="b-play" aria-pressed="true">Pause</button></div>
+    <div id="toast" role="status" hidden></div></div>
+  <div class="side2"><div class="meters" id="meters"></div><div class="tabs" role="tablist"></div><div id="tab" role="tabpanel"></div></div>`;
+
+const TABS = { level: 'Goals', devices: 'Devices', inspect: 'Inspect', traffic: 'Traffic', trace: 'Trace' };
+const node = (id) => s.net.nodes.find((n) => n.id === id);
+const connected = (a, b) => s.net.wires.some((w) => (w[0] === a && w[1] === b) || (w[0] === b && w[1] === a));
+
+function toast(text) {
+  const el = $('#toast');
+  clearTimeout(toastTimer);
+  el.textContent = text; el.hidden = false;
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+}
+
+// ---------- Editing, with undo ----------
+function remember() { s.past.push(JSON.stringify(s.net)); if (s.past.length > 60) s.past.shift(); s.future = []; }
+function edit(change) { remember(); change(); changed(); }
+function travel(from, to) {
+  if (!from.length) return;
+  to.push(JSON.stringify(s.net));
+  s.net = JSON.parse(from.pop());
+  board.show(s.net);
+  if (typeof s.selected === 'string' && !node(s.selected)) select(null);
+  changed();
+}
+function changed() {
+  s.issues = lint(s.net);
+  s.trace = null; board.follow(null);
+  board.show(s.net);
+  store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags };
+  save();
+  s.live = step(s.net, s.traffic, s.live?.state ?? freshState(), s.flags);
+  board.update(s.live, s.issues);
+  meters(); drawTab(); check();
+  $('#b-undo').disabled = !s.past.length; $('#b-redo').disabled = !s.future.length;
+}
+function add(type, x, y) {
+  if (s.net.nodes.length >= 60) return toast('This board is full at 60 devices.');
+  let i = 1;
+  while (node(`${type}${i}`)) i += 1;
+  if (x === undefined) {
+    [x, y] = board.centre();
+    while (s.net.nodes.some((n) => Math.abs(n.x - x) < 60 && Math.abs(n.y - y) < 70)) { x += 36; y += 78; }
+  }
+  const byTap = !dragged;
+  const n = newDevice(type, `${type}${i}`, Math.round(x / 6) * 6, Math.round(y / 6) * 6);
+  // If one device is selected and can talk to the new one, cable them.
+  const from = typeof s.selected === 'string' && node(s.selected);
+  edit(() => { s.net.nodes.push(n); if (from && canLink(from.type, type)) s.net.wires.push([from.id, n.id]); });
+  if (byTap) board.fit(); // a tapped device may have landed outside the view
+  toast(from && canLink(from.type, type) ? `${DEVICES[type].name} added and cabled to ${DEVICES[from.type].name.toLowerCase()}.` : `${DEVICES[type].name} added. Select it and drag its + to connect.`);
+}
+function connect(a, b) {
+  s.linking = null; board.link(null);
+  if (connected(a, b)) { toast('These two are already connected.'); return drawTab(); }
+  const p = DEVICES[node(a).type].name, q = DEVICES[node(b).type].name;
+  if (!canLink(node(a).type, node(b).type)) { toast(`${p} and ${q.toLowerCase()} have nothing to say to each other.`); return drawTab(); }
+  edit(() => s.net.wires.push([a, b]));
+}
+function remove() {
+  const sel = s.selected;
+  if (!sel || node(sel)?.type === 'client') return;
+  edit(() => {
+    if (Array.isArray(sel)) s.net.wires = s.net.wires.filter((w) => w.join('|') !== sel.join('|'));
+    else { s.net.nodes = s.net.nodes.filter((n) => n.id !== sel); s.net.wires = s.net.wires.filter((w) => !w.includes(sel)); }
+    s.selected = null; board.select(null);
+  });
+}
+function select(what, tab = true) {
+  s.selected = what; s.linking = null;
+  board.select(what); board.link(null);
+  if (what && tab) s.tab = 'inspect';
+  drawTab();
+}
+
+// ---------- Live numbers ----------
+function meters() {
+  const r = s.live, questions = r.quality !== null;
+  $('#meters').innerHTML = [['Served', share(r.ok), r.ok < 0.995], ['Pages', time(r.ms), r.ms > 400], ...(questions ? [['Resolved', share(r.quality), r.quality < 0.6], ['AI reply', time(r.aiMs), r.aiMs > 8000]] : []), ['A week', rupees(r.cost), false]]
+    .map(([name, value, bad]) => `<div>${name}<b class="${bad ? 'bad' : ''}">${value}</b></div>`).join('');
+}
+function goalList() {
+  const g = s.level.goals, r = s.checked;
+  if (!r) return [];
+  return [
+    g.ok && ['Serve every request', share(r.worst.ok), r.worst.ok >= g.ok],
+    g.quality && [`Resolve ${share(g.quality)} of AI requests`, r.last.quality === null ? '0%' : share(r.last.quality), (r.last.quality ?? 0) >= g.quality],
+    g.aiMs && [`AI replies under ${g.aiMs / 1000} seconds`, r.last.quality ? time(r.last.aiMs) : 'No replies', !!r.last.quality && r.last.aiMs <= g.aiMs],
+    g.cost && [`Spend at most ${rupees(g.cost)} a week`, rupees(r.last.cost), r.last.cost <= g.cost],
+    g.chaos && ['Survive losing any one device', r.weak.length ? `Depends on ${[...new Set(r.weak.map((n) => DEVICES[n.type].name.toLowerCase()))].slice(0, 2).join(', ')}` : r.worst.ok > 0.9 ? 'Yes' : 'Not yet', !r.weak.length && r.worst.ok > 0.9],
+  ].filter(Boolean);
+}
+function check() {
+  clearTimeout(checker);
+  if (!s.level) return;
+  checker = setTimeout(() => {
+    if (!s) return;
+    const l = s.level;
+    // Goals always use the level's own traffic, whatever the sliders say.
+    s.checked = { ...settle(s.net, l.traffic, l.flags, l.minutes, l.wave), weak: l.goals.chaos ? weakPoints(s.net, l.traffic, l.flags) : [] };
+    const won = goalList().every((g) => g[2]) && !s.net.nodes.some((n) => n.off);
+    if (won && !s.won) { s.tab = 'level'; toast('Level complete.'); }
+    s.won = won;
+    if (won && !s.shownSolution) { store.done[l.id] = true; save(); }
+    if (s.tab === 'level') drawTab(); else drawTabs();
+  }, 160);
+}
+function pulse() {
+  clearTimeout(timer);
+  if (!s) return;
+  if (s.playing) {
+    s.minute += 1;
+    const m = s.level?.wave?.(s.minute % 24) ?? {};
+    const now = Object.fromEntries(Object.entries(s.traffic).map(([k, v]) => [k, v * (m[k] ?? 1)]));
+    s.live = step(s.net, now, s.live.state, s.flags);
+    board.update(s.live, s.issues);
+    meters();
+    if (s.tab === 'inspect') liveStats();
+    // Show a sample of real requests, each following its own path.
+    const kinds = Object.entries(now).filter(([, v]) => v > 0), total = kinds.reduce((t, [, v]) => t + Math.sqrt(v), 0);
+    const count = Math.min(9, 2 + Math.sqrt(total) * 0.8);
+    for (let i = 0; i < count; i++) {
+      let dice = Math.random() * total, kind = kinds[0]?.[0];
+      for (const [k, v] of kinds) { kind = k; dice -= Math.sqrt(v); if (dice <= 0) break; }
+      if (kind) { const run = trace(s.net, kind, s.live.state, s.flags); setTimeout(() => s?.playing && board.send(run.events, kind === 'ask' || kind === 'act', kind === 'bot'), Math.random() * 600); }
+    }
+  }
+  timer = setTimeout(pulse, 620);
+}
+
+// ---------- Tabs ----------
+function drawTabs() {
+  const names = Object.keys(TABS).filter((t) => t !== 'level' || s.level);
+  const html = names.map((t) => `<button role="tab" aria-selected="${s.tab === t}" data-tab="${t}">${TABS[t]}${t === 'level' && s.won ? ' ✓' : ''}</button>`).join('');
+  if ($('.tabs', root).innerHTML !== html) $('.tabs', root).innerHTML = html;
+}
+function drawTab() {
+  drawTabs();
+  $('#tab').innerHTML = { level: levelTab, devices: devicesTab, inspect: inspectTab, traffic: trafficTab, trace: traceTab }[s.tab]();
+  if (s.tab === 'inspect') liveStats();
+}
+function levelTab() {
+  const l = s.level, i = LEVELS.indexOf(l);
+  return `<p class="soft">Level ${i + 1} of ${LEVELS.length}, ${l.tag}</p><h2>${l.name}</h2><p>${l.text}</p>
+    <ul class="goals">${goalList().map(([text, now, met]) => `<li class="${met ? 'met' : ''}"><span>${text}</span><b>${now}</b></li>`).join('')}</ul>
+    ${s.won ? `<div class="tip"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3><p>${l.why}</p><div class="actions">${LEVELS[i + 1] ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}<button class="link" data-do="leave">All levels</button></div></div>` : ''}
+    <div class="helpers"><button class="link" data-do="reset">Start over</button>${s.won ? '' : '<button class="link" data-do="solution">Show a solution</button>'}</div>`;
+}
+function devicesTab() {
+  const allowed = s.level ? s.level.devices : Object.keys(DEVICES).filter((t) => t !== 'client');
+  return `<p class="soft">Tap to add, or drag onto the board. With a device selected, a new one is cabled to it when that makes sense.</p>
+    ${GROUPS.map((g) => { const list = allowed.filter((t) => DEVICES[t].group === g); return list.length ? `<h3>${g}</h3><div class="palette">${list.map((t) => `<button data-add="${t}" title="${escape(DEVICES[t].info)}">${icon(t)}<span>${DEVICES[t].name}</span></button>`).join('')}</div>` : ''; }).join('')}
+    <h3>On the board</h3><div class="placed">${s.net.nodes.map((n) => `<button data-pick="${n.id}">${icon(n.type)}<span>${DEVICES[n.type].name}${/\d/.test(n.id) && s.net.nodes.filter((x) => x.type === n.type).length > 1 ? ` (${n.id})` : ''}</span></button>`).join('')}</div>`;
+}
+function inspectTab() {
+  if (Array.isArray(s.selected)) {
+    const [a, b] = s.selected.map((id) => DEVICES[node(id)?.type]?.name);
+    return `<h2>Cable</h2><p>${a} to ${b}.</p><p class="soft" id="stat"></p><button class="link bad" data-do="remove">Remove cable</button>`;
+  }
+  const n = node(s.selected);
+  if (!n) {
+    const list = s.issues;
+    return `<h2>Nothing selected</h2><p class="soft">Tap a device to set it up. Drag its + onto another device to cable them. Pinch or scroll to zoom.</p>
+      ${list.length ? `<h3>Needs attention</h3><ul class="issues">${list.map((i) => `<li>${i.id ? `<button class="link" data-pick="${i.id}">${DEVICES[node(i.id).type].name}</button> ` : ''}${i.text}</li>`).join('')}</ul>` : ''}`;
+  }
+  const d = DEVICES[n.type], issue = s.issues.filter((i) => i.id === n.id);
+  const fields = (d.config ?? []).map((c) => (c.count
+    ? `<div class="field"><div class="head"><b>${c.name}</b><div class="count"><button data-cfg="${c.id}" data-v="${n.cfg[c.id] - 1}" ${n.cfg[c.id] <= c.count[0] ? 'disabled' : ''} aria-label="Fewer">−</button><output>${n.cfg[c.id]}</output><button data-cfg="${c.id}" data-v="${n.cfg[c.id] + 1}" ${n.cfg[c.id] >= c.count[1] ? 'disabled' : ''} aria-label="More">+</button></div></div><p class="soft">${c.note}</p></div>`
+    : `<div class="field"><b>${c.name}</b><div class="seg" style="--n:${c.options.length};--i:${n.cfg[c.id]}">${c.options.map((o, i) => `<button data-cfg="${c.id}" data-v="${i}" aria-pressed="${n.cfg[c.id] === i}" aria-checked="${n.cfg[c.id] === i}" role="radio">${o}</button>`).join('')}</div><p class="soft">${c.note}</p></div>`)).join('');
+  const partners = s.net.nodes.filter((m) => m.id !== n.id && canLink(n.type, m.type));
+  return `<div class="title">${icon(n.type)}<h2>${d.name}</h2></div><p>${d.info}</p>${issue.map((i) => `<p class="warnbox">${i.text}</p>`).join('')}
+    ${n.type === 'client' ? '' : `<dl class="rows" id="stat"></dl>`}${fields}
+    ${partners.length ? `<div class="field"><b>Cables</b><div class="chips">${partners.map((m) => `<button data-wire="${m.id}" aria-pressed="${connected(n.id, m.id)}">${DEVICES[m.type].name}${partners.filter((x) => x.type === m.type).length > 1 ? ` ${m.id.replace(/\D+/, '') || 1}` : ''}</button>`).join('')}</div><p class="soft">Tap to connect or disconnect.</p></div>` : ''}
+    ${n.type === 'client' ? '' : `<div class="helpers"><button class="link" data-do="power">${n.off ? 'Switch on' : 'Switch off'}</button><button class="link" data-do="copy">Duplicate</button><button class="link bad" data-do="remove">Remove</button></div>`}`;
+}
+function liveStats() {
+  const el = $('#stat');
+  if (!el) return;
+  if (Array.isArray(s.selected)) { el.textContent = `Carrying ${Math.round(s.live.wires[[...s.selected].sort().join('|')] ?? 0).toLocaleString('en-IN')} requests a second.`; return; }
+  const n = node(s.selected), cap = capacityOf(n), u = s.live.util[n.id] ?? 0, row = (a, b, bad) => `<dt>${a}</dt><dd class="${bad ? 'bad' : ''}">${b}</dd>`;
+  el.innerHTML = row('Load', n.off ? 'Switched off' : `${Math.round((s.live.loads[n.id] ?? 0) * 10) / 10} of ${Math.round(cap).toLocaleString('en-IN')} a second`, u > 1)
+    + (n.type === 'queue' ? row('Waiting', `${Math.round(s.live.state.backlog[n.id] ?? 0).toLocaleString('en-IN')} of 60,000`) : row('Busy', `${Math.round(u * 100)}%`, u > 1))
+    + row('Cost', costOf(n) ? `${rupees(costOf(n))} a week` : n.type === 'llm' ? `Tokens only, ${rupees(s.live.tokenCost)} in total` : 'Free');
+}
+function trafficTab() {
+  return `<p class="soft">Requests a second.${s.level ? ' Goals are always checked with the level\'s own traffic.' : ''}</p>
+    ${Object.entries(KINDS).map(([k, { plural }]) => `<div class="slider"><label for="t-${k}">${plural}</label><output>${Math.round(s.traffic[k] ?? 0).toLocaleString('en-IN')}</output><input type="range" id="t-${k}" data-kind="${k}" min="0" max="100" value="${Math.round(Math.sqrt((s.traffic[k] ?? 0) / LIMITS[k]) * 100)}"></div>`).join('')}
+    <h3>Things going wrong</h3><div class="flags">${Object.entries(FLAGS).map(([f, [name, line]]) => `<button data-flag="${f}" aria-pressed="${!!s.flags[f]}"><b>${name}</b><span>${line}</span></button>`).join('')}<button data-do="chaos"><b>Find weak points</b><span>Switch off each device in turn.</span></button></div>
+    <p id="chaos" role="status"></p>
+    ${s.level ? '' : `<h3>Start from an example</h3><div class="chips">${TEMPLATES.map((t) => `<button data-template="${t.id}">${t.name}</button>`).join('')}</div>
+    <h3>Share this design</h3><p class="soft">Copy it as text, or paste one below and load it.</p><textarea id="code" rows="3" aria-label="Design as text" spellcheck="false"></textarea><div class="helpers"><button class="link" data-do="copycode">Copy design</button><button class="link" data-do="loadcode">Load pasted design</button></div>`}`;
+}
+function traceTab() {
+  const kinds = Object.keys(KINDS), t = s.trace;
+  const list = t?.run.events.slice(0, t.at + 1) ?? [];
+  const label = (id) => (id ? DEVICES[node(id).type].name : '');
+  const over = t && t.at >= t.run.events.length - 1;
+  return `<p class="soft">Send one request and follow it hop by hop.</p><div class="chips">${kinds.map((k) => `<button data-send="${k}" aria-pressed="${t?.kind === k}">${KINDS[k].name}</button>`).join('')}</div>
+    ${t ? `${t.run.note ? `<p class="warnbox">${t.run.note}</p>` : ''}<ol class="hops">${list.map((e) => `<li class="${e.fail ? 'bad' : ''}"><span>${label(e.from)} → <b>${label(e.to)}</b></span><i>${time(e.ms)}</i>${e.note ? `<small>${e.note}</small>` : ''}</li>`).join('')}</ol>
+      ${over ? `<p class="${t.run.ok ? 'good' : 'bad'}"><b>${t.run.ok ? `Done in ${time(t.run.ms)}.` : 'The request failed.'}</b>${t.run.ok && (t.kind === 'ask' || t.kind === 'act') ? ` Chance that it was resolved: ${share(t.run.quality)}.` : ''}</p>` : ''}
+      <div class="helpers">${over ? '' : `<button class="link" data-do="hop">Next hop</button><button class="link" data-do="auto">${t.auto ? 'Stop' : 'Play'}</button>`}<button class="link" data-do="again">Send another</button></div>` : ''}`;
+}
+function send(kind) {
+  s.playing = false; playButton(); board.clear();
+  s.trace = { kind, run: trace(s.net, kind, s.live.state, s.flags), at: 0, auto: true };
+  board.follow(s.trace.run.events[0] ?? null);
+  drawTab(); autoHop();
+}
+function hop() {
+  const t = s?.trace;
+  if (!t || t.at >= t.run.events.length - 1) return;
+  t.at += 1;
+  board.follow(t.run.events[t.at]);
+  drawTab();
+  $('.hops li:last-child')?.scrollIntoView({ block: 'nearest' });
+}
+let hopTimer;
+function autoHop() {
+  clearTimeout(hopTimer);
+  hopTimer = setTimeout(() => { if (s?.trace?.auto && s.tab === 'trace') { hop(); autoHop(); } }, 950);
+}
+function playButton() { $('#b-play').textContent = s.playing ? 'Pause' : 'Run'; $('#b-play').setAttribute('aria-pressed', s.playing); if (s.playing) board.follow(null); }
+
+// ---------- Input ----------
+const load = (net, tidy = true) => { remember(); s.net = structuredClone(net); if (tidy) arrange(s.net, board.aspect()); s.selected = null; board.select(null); s.live = null; changed(); board.fit(); };
+const ACTIONS = {
+  remove, hop, leave: () => leave(),
+  power: () => edit(() => { const n = node(s.selected); n.off = !n.off; }),
+  copy: () => {
+    const from = node(s.selected);
+    edit(() => {
+      let i = 1; while (node(`${from.type}${i}`)) i += 1;
+      const n = { ...structuredClone(from), id: `${from.type}${i}`, x: from.x + 12, y: from.y + 96, off: false };
+      s.net.nodes.push(n);
+      s.net.wires.push(...s.net.wires.filter((w) => w.includes(from.id)).map((w) => w.map((id) => (id === from.id ? n.id : id))));
+    });
+    toast('Duplicated, with the same cables.');
+  },
+  reset: () => { s.shownSolution = false; s.won = false; load(s.level.start); },
+  solution: () => { s.shownSolution = true; load(s.level.solution); },
+  nextlevel: () => openBuild(LEVELS[LEVELS.indexOf(s.level) + 1].id, leave),
+  auto: () => { s.trace.auto = !s.trace.auto; drawTab(); autoHop(); },
+  again: () => send(s.trace.kind),
+  chaos: () => {
+    const weak = weakPoints(s.net, s.traffic, s.flags);
+    $('#chaos').innerHTML = s.live.ok < 0.9 ? 'Fix the failures you already have first.' : weak.length ? `You cannot afford to lose: <b class="bad">${[...new Set(weak.map((n) => DEVICES[n.type].name.toLowerCase()))].join(', ')}</b>.` : '<b class="good">You can lose any one device and keep running.</b>';
+  },
+  copycode: async () => {
+    const text = JSON.stringify({ net: s.net, traffic: s.traffic, flags: s.flags });
+    $('#code').value = text;
+    try { await navigator.clipboard.writeText(text); toast('Design copied.'); } catch { $('#code').select(); toast('Select the text and copy it.'); }
+  },
+  loadcode: () => {
+    const data = readDesign($('#code').value);
+    if (!data) return toast('That is not a design from this game.');
+    s.traffic = data.traffic; s.flags = data.flags;
+    load(data.net, false);
+    toast('Design loaded.');
+  },
+};
+/** Pasted text is untrusted: rebuild it from known devices, options and numbers. */
+export function readDesign(text) {
+  try {
+    const raw = JSON.parse(text), ids = new Set(), num = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
+    const nodes = raw.net.nodes.slice(0, 60).filter((n) => Object.hasOwn(DEVICES, n.type) && /^[a-z]+\d*$/.test(n.id) && !ids.has(n.id) && ids.add(n.id)).map((n) => {
+      const clean = newDevice(n.type, n.id, num(n.x, -5000, 5000), num(n.y, -5000, 5000));
+      for (const c of DEVICES[n.type].config ?? []) clean.cfg[c.id] = Math.round(num(n.cfg?.[c.id], c.count ? c.count[0] : 0, c.count ? c.count[1] : c.options.length - 1));
+      clean.off = n.type !== 'client' && !!n.off;
+      return clean;
+    });
+    if (nodes.filter((n) => n.type === 'client').length !== 1) return null;
+    const wires = raw.net.wires.filter((w) => Array.isArray(w) && w.length === 2 && w[0] !== w[1] && ids.has(w[0]) && ids.has(w[1])).slice(0, 400).map(([a, b]) => [a, b]);
+    return { net: { nodes, wires }, traffic: Object.fromEntries(Object.keys(KINDS).map((k) => [k, num(raw.traffic?.[k], 0, LIMITS[k])])), flags: Object.fromEntries(Object.keys(FLAGS).map((f) => [f, !!raw.flags?.[f]])) };
+  } catch { return null; }
+}
+
+root.addEventListener('click', ({ target }) => {
+  if (!s) return;
+  const b = target.closest('button');
+  if (!b || b.disabled) return;
+  const d = b.dataset;
+  if (d.tab) { s.tab = d.tab; if (d.tab !== 'trace') { s.trace = null; board.follow(null); } drawTab(); $('.side2').scrollTop = 0; }
+  if (d.do) ACTIONS[d.do]();
+  if (d.add && !dragged) add(d.add);
+  if (d.pick) select(d.pick);
+  if (d.cfg) edit(() => { node(s.selected).cfg[d.cfg] = Number(d.v); });
+  if (d.wire) { if (connected(s.selected, d.wire)) edit(() => { s.net.wires = s.net.wires.filter((w) => !(w.includes(s.selected) && w.includes(d.wire))); }); else connect(s.selected, d.wire); }
+  if (d.send) send(d.send);
+  if (d.flag) { s.flags = { ...s.flags, [d.flag]: !s.flags[d.flag] }; changed(); }
+  if (d.template) { const t = TEMPLATES.find((x) => x.id === d.template); s.traffic = { ...t.traffic }; s.flags = {}; load(t.net); toast(`Loaded: ${t.name}. Undo brings your board back.`); }
+});
+root.addEventListener('input', ({ target }) => {
+  const k = target.dataset.kind;
+  if (!k) return;
+  s.traffic = { ...s.traffic, [k]: Math.round((target.value / 100) ** 2 * LIMITS[k]) };
+  target.previousElementSibling.textContent = s.traffic[k].toLocaleString('en-IN');
+  store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags }; save();
+});
+// Drag a device out of the palette. A plain tap still adds it to the middle.
+let dragged = false;
+root.addEventListener('pointerdown', (e) => {
+  const b = e.target.closest('[data-add]');
+  dragged = false;
+  if (!b || !s) return;
+  const type = b.dataset.add, x0 = e.clientX, y0 = e.clientY, touch = e.pointerType === 'touch';
+  let over = false;
+  const move = (m) => {
+    // On a phone the list must still scroll, so only an upward pull starts a drag.
+    if (!dragged && (touch ? y0 - m.clientY > 14 : Math.hypot(m.clientX - x0, m.clientY - y0) > 6)) dragged = true;
+    if (dragged) over = board.ghost(type, m.clientX, m.clientY);
+  };
+  const up = (m) => {
+    removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+    board.ghost(null);
+    if (dragged && over && m.type === 'pointerup') { const box = $('#board').getBoundingClientRect(); add(type, ...board.toWorld(m.clientX - box.left, m.clientY - box.top)); }
+    setTimeout(() => { dragged = false; }, 0);
+  };
+  addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+});
+addEventListener('keydown', (e) => {
+  if (!s || /INPUT|TEXTAREA/.test(e.target.tagName) || document.querySelector('dialog[open]')) return;
+  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); remove(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) travel(s.future, s.past); else travel(s.past, s.future); }
+  if (e.key === 'Escape') select(null);
+});
+$('#b-undo').onclick = () => travel(s.past, s.future);
+$('#b-redo').onclick = () => travel(s.future, s.past);
+$('#b-tidy').onclick = () => { edit(() => arrange(s.net, board.aspect())); board.fit(); };
+$('#b-fit').onclick = () => board.fit();
+$('#b-play').onclick = () => { s.playing = !s.playing; s.trace = null; playButton(); if (s.tab === 'trace') drawTab(); };
+
+let leave = () => {};
+/** Open a level by id, or the sandbox with id "sandbox". */
+export function openBuild(id, onLeave) {
+  leave = onLeave;
+  const level = LEVELS.find((l) => l.id === id), saved = store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
+  root.hidden = false;
+  document.body.classList.add('building');
+  board ??= createBoard($('#board'), {
+    select, selectWire: (w) => select(w), connect, beforeMove: remember, moved: changed,
+  });
+  s = {
+    id, level, net: structuredClone(saved?.net ?? base.start), traffic: level ? { ...level.traffic } : { ...(saved?.traffic ?? base.traffic) }, flags: { ...(level ? level.flags : saved?.flags) },
+    past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, shownSolution: false,
+  };
+  if (!saved) arrange(s.net, board.aspect());
+  board.select(null); board.link(null); board.clear(); board.show(s.net);
+  board.start();
+  changed(); playButton(); pulse();
+  requestAnimationFrame(() => board.fit(true));
+  $('.side2').scrollTop = 0;
+}
+export function closeBuild() {
+  if (!s) return;
+  s = null;
+  clearTimeout(timer); clearTimeout(checker);
+  board.stop();
+  root.hidden = true;
+  document.body.classList.remove('building');
+}

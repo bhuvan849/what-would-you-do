@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>What Would You Do?</title>
+<meta name="claude:search" content="A minimal browser strategy game about system design. Pick one of four companies (food delivery, video streaming, payments, AI support agent) and run its architecture for eight weeks through traffic spikes, outages and tight budgets. Or build networks freely: drag devices such as load balancers, databases, vector stores and LLMs onto a board, cable them, trace single requests and use a sandbox, like a packet tracer for system design. Live animated architecture diagram, hourly simulation, hands-on lessons and a coached practice game. System design simulator, infrastructure tycoon.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header><h1>What Would You Do?</h1><nav><button id="help" class="text">Guide</button><button id="quit" class="text" hidden>Quit</button></nav></header>
+<main><section id="stage"><div id="stats"></div><canvas id="diagram" role="img" aria-label="Architecture diagram"></canvas><p id="caption"></p></section>
+<section id="panel"><p>Loading the simulation…</p></section></main>
+<section id="build" aria-label="Build" hidden></section>
+<aside id="coach" role="status" hidden></aside>
+<footer id="bar"></footer>
+<dialog id="guide" aria-label="Guide"></dialog>
+<script type="module" src="src/ui.js"></script>
+</body></html>

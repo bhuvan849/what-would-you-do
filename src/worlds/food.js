@@ -1,0 +1,37 @@
+import { COMMON, at, curve, daily } from './shared.js';
+
+export default {
+  id: 'food', name: 'Food delivery', line: 'Two rushes a day, and every match night is a spike.',
+  kinds: { static: 'Photos', read: 'Menus', write: 'Orders' }, client: 'Customers',
+  mix: { static: 0.4, read: 0.48, write: 0.12 }, paidBy: 'write',
+  rpsPerUser: 0.01, revenuePerUserDay: 0.56, fixedCost: 20000, egress: 0.00003, latencyTarget: 300,
+  blame: 1, staleCost: 1, dataLossCost: 3,
+  // To pay, a customer must load the menu and place the order.
+  earn: (r) => r.readOk * r.writeOk,
+  shape: curve(0.08, [13, 1.6, 0.6], [20, 1.9, 1]),
+  start: { users: 20000, cash: 90000, growth: 0.2, infra: {} },
+  parts: ['servers', 'autoscale', 'lb', 'cdn', 'limiter', 'cache', 'ttl', 'db', 'replicas', 'sync', 'shards', 'queue', 'zones', 'deploy', 'monitoring', 'breaker'],
+  events: [
+    { id: 'final', title: 'Cricket final on Saturday', hits: 'Everything at once',
+      brief: 'The whole country orders between 18:00 and 23:00. Expect 3 to 4.5 times normal traffic.',
+      windows: (r) => [{ from: at(5, 18), hours: 5, all: 3 + r * 1.5 }],
+      lesson: 'Size for the peak, not the average. An hour of failure on your best night costs more than a week of spare servers.' },
+    { id: 'viral', title: 'A food vlogger visits', hits: 'Menu reads',
+      brief: 'The video drops on Tuesday. Menu views could run at 4 to 6 times normal for three evenings, with few extra orders.',
+      windows: (r) => daily([1, 2, 3], 17, 6, { read: 4 + r * 2 }),
+      lesson: 'Millions of reads of the same few pages is the textbook case for a cache. Replicas also work, at several times the price.' },
+    { id: 'rain', title: 'Three days of heavy rain', hits: 'Order writes',
+      brief: 'Nobody wants to go out from Wednesday to Friday. Orders should be 2.5 to 4 times normal at dinner. Browsing stays flat.',
+      windows: (r) => daily([2, 3, 4], 18, 5, { write: 2.5 + r * 1.5 }),
+      lesson: 'Writes cannot be cached or sent to a replica. Your options are a queue to smooth them, a bigger primary, or shards.' },
+    { id: 'flash', title: 'Flash sale at noon', hits: 'Everything, instantly',
+      brief: 'Marketing booked a push notification to every user at 12:00 on Friday. Traffic will jump 4 to 6 times within a minute and last 2 hours.',
+      windows: (r) => [{ from: at(4, 12), hours: 2, all: 4 + r * 2 }],
+      lesson: 'Autoscaling watches the past, so it arrives late to an instant spike. For a sale on your own calendar, add capacity before the notification goes out.' },
+    COMMON.server, COMMON.db, COMMON.deploy, COMMON.cache, COMMON.bots, COMMON.partner, COMMON.slump, COMMON.zone,
+  ],
+  finale: { id: 'nye', title: "New Year's Eve", hits: 'Order writes',
+    brief: 'Sunday is the biggest night of the year. Last year it ran at 3 to 4 times normal from 18:00 to midnight, with 40% more orders per visitor.',
+    windows: (r) => [{ from: at(6, 18), hours: 6, all: 3 + r, write: 1.4 }],
+    lesson: 'You knew the date all along. The cheapest way to survive a planned spike is to start building weeks before it.' },
+};

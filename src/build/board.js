@@ -1,0 +1,256 @@
+// The board: a pan-and-zoom canvas where devices are dragged and cabled.
+// It draws what it is given and reports what the player did through `on`.
+
+import { DEVICES, canLink } from './devices.js';
+
+const SIZE = 54, still = matchMedia('(prefers-reduced-motion: reduce)');
+const paths = Object.fromEntries(Object.entries(DEVICES).map(([type, d]) => [type, new Path2D(d.icon)]));
+const mix = (a, b, k) => a.map((v, i) => Math.round(v + (b[i] - v) * k));
+const css = (c, alpha = 1) => `rgba(${c.join()},${alpha})`;
+
+export function createBoard(canvas, on) {
+  const ctx = canvas.getContext('2d');
+  let net = { nodes: [], wires: [] }, live = null, problems = new Set(), badWires = new Set();
+  let selected = null, linking = null, width = 0, height = 0, running = false, last = 0;
+  const view = { x: 0, y: 0, k: 1 }, goal = { x: 0, y: 0, k: 1 };
+  const shown = new Map();        // smoothed position and fill per device
+  let dots = [], colours = {}, drag = null, dropType = null, dropAt = null, follow = null;
+  const fingers = new Map();
+
+  const probe = document.createElement('i');
+  probe.hidden = true;
+  canvas.after(probe);
+  function readColours() {
+    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'fill']) {
+      probe.style.color = `var(--${name})`;
+      colours[name] = getComputedStyle(probe).color.match(/[\d.]+/g).slice(0, 3).map(Number);
+    }
+  }
+  const watchTheme = new MutationObserver(readColours);
+  watchTheme.observe(document.documentElement, { attributes: true });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', readColours);
+
+  function resize() {
+    const box = canvas.getBoundingClientRect(), ratio = Math.min(devicePixelRatio || 1, 2.5);
+    if (!box.width) return;
+    const first = !width;
+    width = box.width; height = box.height;
+    canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (first) fit(true); else if (!drag) fit();
+  }
+  const watchSize = new ResizeObserver(resize);
+  watchSize.observe(canvas);
+
+  const node = (id) => net.nodes.find((n) => n.id === id);
+  const toWorld = (x, y) => [(x - view.x) / view.k, (y - view.y) / view.k];
+  const local = (e) => { const b = canvas.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  const spot = (id) => { const s = shown.get(id); return s && [s.x, s.y]; };
+
+  /** Zoom and pan so everything is visible. */
+  function fit(now) {
+    if (!width) return;
+    const xs = net.nodes.map((n) => n.x), ys = net.nodes.map((n) => n.y);
+    if (!xs.length) { xs.push(0); ys.push(0); }
+    const w = Math.max(...xs) - Math.min(...xs) + 130, h = Math.max(...ys) - Math.min(...ys) + 130;
+    goal.k = Math.max(0.3, Math.min(1.25, width / w, (height - 44) / h)); // 44 px for the toolbar
+    goal.x = width / 2 - ((Math.max(...xs) + Math.min(...xs)) / 2) * goal.k;
+    goal.y = height / 2 + 22 - ((Math.max(...ys) + Math.min(...ys)) / 2 + 8) * goal.k;
+    if (now || still.matches) Object.assign(view, goal);
+  }
+  function zoom(factor, cx = width / 2, cy = height / 2, now) {
+    const k = Math.max(0.3, Math.min(2.2, goal.k * factor)), f = k / goal.k;
+    goal.x = cx - (cx - goal.x) * f; goal.y = cy - (cy - goal.y) * f; goal.k = k;
+    if (now) Object.assign(view, goal);
+  }
+
+  function hitNode(x, y, touch) {
+    const [wx, wy] = toWorld(x, y), reach = SIZE / 2 + (touch ? 8 : 3);
+    return [...net.nodes].reverse().find((n) => Math.abs(n.x - wx) < reach && Math.abs(n.y - wy) < reach);
+  }
+  /** The round cable socket on the right of the selected device. */
+  function hitSocket(x, y, touch) {
+    const n = node(selected);
+    if (!n) return null;
+    const [wx, wy] = toWorld(x, y);
+    return Math.hypot(wx - (n.x + SIZE / 2 + 13), wy - n.y) < (touch ? 22 : 13) / Math.min(1, view.k) ? n : null;
+  }
+  function hitWire(x, y) {
+    const [wx, wy] = toWorld(x, y);
+    let best = null, near = 10 / view.k;
+    for (const w of net.wires) {
+      const a = node(w[0]), b = node(w[1]);
+      if (!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y, t = Math.max(0, Math.min(1, ((wx - a.x) * dx + (wy - a.y) * dy) / (dx * dx + dy * dy || 1)));
+      const d = Math.hypot(wx - a.x - dx * t, wy - a.y - dy * t);
+      if (d < near) { near = d; best = w; }
+    }
+    return best;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    const [x, y] = local(e), touch = e.pointerType === 'touch';
+    canvas.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, [x, y]);
+    if (fingers.size === 2) { const [p, q] = [...fingers.values()]; drag = { kind: 'pinch', gap: Math.hypot(p[0] - q[0], p[1] - q[1]) }; return; }
+    const socket = !linking && hitSocket(x, y, touch), n = hitNode(x, y, touch);
+    if (socket) drag = { kind: 'wire', from: socket.id, x, y };
+    else if (n) { const [wx, wy] = toWorld(x, y); drag = { kind: 'node', id: n.id, dx: n.x - wx, dy: n.y - wy, x, y, moved: false }; }
+    else drag = { kind: 'pan', x, y, vx: goal.x, vy: goal.y, moved: false };
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const [x, y] = local(e);
+    if (fingers.has(e.pointerId)) fingers.set(e.pointerId, [x, y]);
+    if (!drag) { canvas.style.cursor = hitSocket(x, y) ? 'crosshair' : hitNode(x, y) ? 'grab' : 'default'; return; }
+    if (drag.kind === 'pinch' && fingers.size === 2) {
+      const [p, q] = [...fingers.values()], gap = Math.hypot(p[0] - q[0], p[1] - q[1]);
+      zoom(gap / drag.gap, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2, true); drag.gap = gap;
+    }
+    if (drag.kind === 'wire') { drag.x = x; drag.y = y; drag.over = hitNode(x, y, true)?.id; }
+    if (!drag.moved && drag.x !== undefined && Math.hypot(x - drag.x, y - drag.y) > 5 && drag.kind !== 'wire') { drag.moved = true; if (drag.kind === 'node') on.beforeMove(); }
+    if (drag.kind === 'node' && drag.moved) {
+      const [wx, wy] = toWorld(x, y), n = node(drag.id);
+      if (n) { n.x = Math.round((wx + drag.dx) / 6) * 6; n.y = Math.round((wy + drag.dy) / 6) * 6; }
+    }
+    if (drag.kind === 'pan' && drag.moved) { goal.x = view.x = drag.vx + x - drag.x; goal.y = view.y = drag.vy + y - drag.y; }
+  });
+  function release(e) {
+    const [x, y] = local(e), was = drag;
+    fingers.delete(e.pointerId);
+    drag = null;
+    if (!was || was.kind === 'pinch' || e.type === 'pointercancel') return;
+    if (was.kind === 'wire') { const n = hitNode(x, y, true); if (n && n.id !== was.from) on.connect(was.from, n.id); return; }
+    if (was.moved) { if (was.kind === 'node') on.moved(); return; }
+    if (was.kind === 'node') { if (linking && linking !== was.id) on.connect(linking, was.id); else on.select(was.id); return; }
+    const wire = hitWire(x, y);
+    if (wire) on.selectWire(wire); else on.select(null);
+  }
+  canvas.addEventListener('pointerup', release);
+  canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(-e.deltaY * 0.0015), ...local(e)); }, { passive: false });
+
+  const loadColour = (u) => (u < 0.7 ? colours.accent : u < 0.95 ? mix(colours.accent, colours.warn, (u - 0.7) / 0.25) : mix(colours.warn, colours.bad, Math.min(1, (u - 0.95) / 0.08)));
+
+  function drawNode(n) {
+    const s = shown.get(n.id), d = DEVICES[n.type], half = SIZE / 2, dead = n.off, u = s.load;
+    const target = (linking && linking !== n.id && canLink(node(linking)?.type, n.type)) || (drag?.kind === 'wire' && drag.from !== n.id && canLink(node(drag.from)?.type, n.type));
+    ctx.globalAlpha = s.alpha * (dead ? 0.55 : 1);
+    ctx.beginPath(); ctx.roundRect(s.x - half, s.y - half, SIZE, SIZE, 14);
+    ctx.fillStyle = css(colours.bg); ctx.fill();
+    if (!dead && n.type !== 'client') {
+      ctx.save(); ctx.clip();
+      const level = Math.min(1, u) * SIZE;
+      ctx.fillStyle = css(loadColour(u), 0.2); ctx.fillRect(s.x - half, s.y + half - level, SIZE, level);
+      ctx.restore();
+    }
+    if (target) { ctx.save(); ctx.strokeStyle = css(colours.accent, 0.35); ctx.lineWidth = 8; ctx.stroke(); ctx.restore(); }
+    ctx.strokeStyle = css(selected === n.id ? colours.accent : dead ? colours.soft : u > 0.7 ? loadColour(u) : colours.ink);
+    ctx.lineWidth = selected === n.id ? 2.5 : 1.4;
+    if (dead) ctx.setLineDash([4, 4]);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.save(); ctx.translate(s.x - 12, s.y - 12); ctx.strokeStyle = css(dead ? colours.soft : colours.ink); ctx.lineWidth = 1.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(paths[n.type]); ctx.restore();
+
+    // Status light: red for down or failing, amber for a wiring problem or strain.
+    if (n.type !== 'client' || problems.has(n.id)) {
+      ctx.beginPath(); ctx.arc(s.x + half - 7, s.y - half + 7, 4, 0, 7);
+      ctx.fillStyle = css(dead || u > 1 ? colours.bad : problems.has(n.id) || u > 0.85 ? colours.warn : colours.accent); ctx.fill();
+    }
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+    const write = (text, y, weight, colour, size) => { ctx.font = `${weight} ${size}px Geist, system-ui, sans-serif`; ctx.lineWidth = 4; ctx.strokeStyle = css(colours.bg); ctx.strokeText(text, s.x, y); ctx.fillStyle = css(colour); ctx.fillText(text, s.x, y); };
+    const more = (n.cfg.copies ?? 1) > 1 ? ` ×${n.cfg.copies}` : '';
+    const small = view.k < 0.62 ? 15 : 12;
+    write(d.name + more, s.y + half + 11, 500, colours.ink, small);
+    if (view.k >= 0.55 && n.type !== 'client' && !problems.has(n.id)) write(dead ? 'off' : n.type === 'queue' ? `${Math.round(live?.state.backlog[n.id] ?? 0).toLocaleString('en-IN')} waiting` : `${Math.round(u * 100)}%`, s.y + half + 26, 400, u > 1 ? colours.bad : colours.soft, 11);
+    ctx.globalAlpha = 1;
+    if (selected === n.id && !linking) {
+      ctx.beginPath(); ctx.arc(s.x + half + 13, s.y, 9, 0, 7); ctx.fillStyle = css(colours.accent); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(s.x + half + 9, s.y); ctx.lineTo(s.x + half + 17, s.y); ctx.moveTo(s.x + half + 13, s.y - 4); ctx.lineTo(s.x + half + 13, s.y + 4);
+      ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+
+  function frame(time) {
+    if (!running) return;
+    const dt = Math.min(0.05, Math.max(0, (time - last) / 1000)), k = still.matches ? 1 : 1 - Math.exp(-dt * 12);
+    last = time;
+    for (const key in view) view[key] += (goal[key] - view[key]) * k;
+    for (const n of net.nodes) {
+      const want = { x: n.x, y: n.y, load: n.off ? 0 : Math.min(2, live?.util[n.id] ?? 0), alpha: 1 };
+      const s = shown.get(n.id) ?? shown.set(n.id, { ...want, alpha: 0, load: 0 }).get(n.id);
+      const quick = drag?.kind === 'node' && drag.id === n.id ? 1 : k;
+      s.x += (want.x - s.x) * quick; s.y += (want.y - s.y) * quick; s.alpha += (1 - s.alpha) * k; s.load += (want.load - s.load) * k * 0.5;
+    }
+    ctx.clearRect(0, 0, width, height);
+    // Dot grid.
+    const gap = 30 * view.k * (view.k < 0.6 ? 2 : 1);
+    ctx.fillStyle = css(colours.line);
+    for (let x = ((view.x % gap) + gap) % gap; x < width; x += gap) for (let y = ((view.y % gap) + gap) % gap; y < height; y += gap) ctx.fillRect(x, y, 1.4, 1.4);
+
+    ctx.save(); ctx.translate(view.x, view.y); ctx.scale(view.k, view.k);
+    for (const [a, b] of net.wires) {
+      const p = spot(a), q = spot(b), key = [a, b].sort().join('|');
+      if (!p || !q) continue;
+      const bad = badWires.has(key), rate = live?.wires[key] ?? 0, picked = Array.isArray(selected) && selected.join('|') === [a, b].join('|');
+      ctx.beginPath(); ctx.moveTo(...p); ctx.lineTo(...q);
+      ctx.strokeStyle = css(picked ? colours.accent : bad ? colours.warn : rate > 0 ? colours.soft : colours.line, picked || bad ? 1 : 0.75);
+      ctx.lineWidth = picked ? 3 : 1.2 + Math.min(2.2, Math.log10(1 + rate) * 0.7);
+      if (bad) ctx.setLineDash([5, 5]);
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    if (drag?.kind === 'wire' || linking) {
+      const from = spot(drag?.from ?? linking);
+      if (from && drag?.kind === 'wire') { ctx.beginPath(); ctx.moveTo(...from); ctx.lineTo(...toWorld(drag.x, drag.y)); ctx.strokeStyle = css(colours.accent); ctx.lineWidth = 2; ctx.setLineDash([6, 5]); ctx.stroke(); ctx.setLineDash([]); }
+    }
+    dots = dots.filter((d) => {
+      d.t += dt * d.speed;
+      const i = Math.floor(d.t);
+      if (i >= d.hops.length) return false;
+      const [a, b] = d.hops[i], p = spot(a), q = spot(b);
+      if (!p || !q) return false;
+      const f = d.t - i, ease = f * f * (3 - 2 * f), end = d.hops.length - d.t;
+      ctx.globalAlpha = Math.min(1, end * 4, d.t * 6 + 0.2);
+      ctx.beginPath(); ctx.arc(p[0] + (q[0] - p[0]) * ease, p[1] + (q[1] - p[1]) * ease, d.ai ? 4 : 3, 0, 7);
+      ctx.fillStyle = css(d.fail && i >= d.hops.length - 1 ? colours.bad : d.bot ? colours.soft : colours.accent); ctx.fill();
+      if (d.ai) { ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 1.5; ctx.stroke(); }
+      ctx.globalAlpha = 1;
+      return true;
+    });
+    for (const n of net.nodes) drawNode(n);
+    if (follow) {
+      follow.t = Math.min(1, follow.t + dt * 1.9);
+      const p = spot(follow.from), q = spot(follow.to), f = still.matches ? 1 : follow.t * follow.t * (3 - 2 * follow.t);
+      if (p && q) {
+        const x = p[0] + (q[0] - p[0]) * f, y = p[1] + (q[1] - p[1]) * f - 6;
+        ctx.beginPath(); ctx.roundRect(x - 15, y - 10, 30, 21, 5); ctx.fillStyle = css(follow.fail && f > 0.95 ? colours.bad : colours.accent); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(x - 12, y - 6); ctx.lineTo(x, y + 2); ctx.lineTo(x + 12, y - 6); ctx.strokeStyle = css(colours.bg); ctx.lineWidth = 1.8; ctx.stroke();
+      }
+    }
+    ctx.restore();
+    if (dropType && dropAt) {
+      ctx.globalAlpha = 0.75; ctx.beginPath(); ctx.roundRect(dropAt[0] - 27, dropAt[1] - 27, 54, 54, 14); ctx.fillStyle = css(colours.bg); ctx.fill(); ctx.strokeStyle = css(colours.accent); ctx.lineWidth = 2; ctx.stroke();
+      ctx.save(); ctx.translate(dropAt[0] - 12, dropAt[1] - 12); ctx.lineWidth = 1.6; ctx.stroke(paths[dropType]); ctx.restore(); ctx.globalAlpha = 1;
+    }
+    requestAnimationFrame(frame);
+  }
+
+  return {
+    fit, zoom, toWorld,
+    show(next) { net = next; for (const id of shown.keys()) if (!node(id)) shown.delete(id); },
+    update(result, issues) { live = result; problems = new Set(issues.map((i) => i.id).filter(Boolean)); badWires = new Set(issues.filter((i) => i.wire).map((i) => [...i.wire].sort().join('|'))); },
+    select(id) { selected = id; }, link(id) { linking = id; },
+    /** Animate one sampled request, given its hops in order. */
+    send(events, ai, bot) {
+      if (still.matches || dots.length > 110) return;
+      const hops = [];
+      for (const e of events) { const end = hops.at(-1)?.[1]; if (end && end !== e.from) hops.push([end, e.from]); if (e.from) hops.push([e.from, e.to]); }
+      if (hops.length) dots.push({ hops, t: 0, speed: 2.6 + Math.random(), ai, bot, fail: events.at(-1)?.fail });
+    },
+    clear() { dots = []; },
+    follow(event) { follow = event && { ...event, t: 0 }; },
+    ghost(type, x, y) { dropType = type; const b = canvas.getBoundingClientRect(); dropAt = type ? [x - b.left, y - b.top] : null; return type && x > b.left && x < b.right && y > b.top && y < b.bottom; },
+    aspect() { const b = canvas.getBoundingClientRect(); return b.height ? b.width / b.height : 1.7; },
+    centre() { return toWorld(width / 2, height / 2); },
+    start() { readColours(); resize(); if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } },
+    stop() { running = false; width = 0; },
+  };
+}
