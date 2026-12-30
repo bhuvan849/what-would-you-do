@@ -32,6 +32,18 @@ Opening `index.html` directly will not work, because browsers block modules on `
 - `levels.js`: 24 levels in six chapters, and their solutions. The tests play every solution.
 - `board.js`: the canvas (drag, cable, pan, zoom). `build.js`: tabs, the phone sheet, undo, goals, badges, sharing.
 
+## Playing together
+
+`src/friends.js` runs the screens. The parts worth reading are the pure ones:
+
+- `src/build/match.js`: patches for shared editing, attacks and scoring. No network code, so it is easy to test.
+- `src/build/goals.js`: whether a board meets a level's goals.
+- `src/build/net.js`: rooms over WebRTC. Browsers are introduced by the free public PeerJS server and then talk directly. The host relays messages.
+
+Players send patches instead of whole boards, so two people can edit at once. After a quiet moment the host sends its board, which settles any crossed edits.
+Everything received is rebuilt from known devices and value ranges (`readDesign`) before it is used.
+Battle scores are calculated on both sides by the same deterministic simulator, so no server is needed. That also means a modified client could cheat, which is fine for friends and would not be for rankings.
+
 To add a device, describe it in `devices.js`, then give it a handler in `network.js` if it forwards requests.
 
 ## How the engine works
@@ -64,3 +76,8 @@ Copy a file in `src/worlds/`, change the traffic mix, daily curve, prices and ev
 - Everyone lives in one time zone, and an hour is the smallest unit of time.
 - Replicas have no lag except at failover.
 - Retries, connection pools and cold database pages are not modelled.
+
+## Credits
+
+- [PeerJS](https://peerjs.com) (MIT), in `src/vendor/`
+- [Anek](https://github.com/EkType/Anek) typeface by Ek Type (SIL Open Font License), in `fonts/`

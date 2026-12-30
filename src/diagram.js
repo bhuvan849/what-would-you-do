@@ -2,6 +2,13 @@
 // `set()` only changes targets; every frame moves positions, fill levels and
 // opacity a little closer to them, so any change glides instead of jumping.
 
+import { DEVICES } from './build/devices.js';
+
+const FONT = 'Anek, system-ui, sans-serif';
+// Which board device each part of the diagram looks like.
+const LOOK = { users: 'client', cdn: 'cdn', limiter: 'waf', lb: 'lb', cache: 'cache', queue: 'queue', db: 'db', vector: 'vector', llm: 'llm' };
+const icons = Object.fromEntries(Object.entries(LOOK).map(([id, type]) => [id, new Path2D(DEVICES[type].icon)]));
+const toneOf = (id) => (id.startsWith('server') || id === 'users' ? 'compute' : id.startsWith('replica') ? 'data' : DEVICES[LOOK[id]]?.group.toLowerCase() ?? 'compute');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const mixColour = (a, b, k) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * k)).join()})`;
 
@@ -15,7 +22,7 @@ export function createDiagram(canvas) {
   probe.hidden = true;
   canvas.after(probe);
   function readColours() {
-    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad']) {
+    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'edge', 'compute', 'data', 'models', 'ai']) {
       probe.style.color = `var(--${name})`;
       const [r, g, b] = getComputedStyle(probe).color.match(/[\d.]+/g).map(Number);
       colours[name] = [r, g, b];
@@ -36,9 +43,9 @@ export function createDiagram(canvas) {
     const add = (id, x, y, label, load, extra = {}) => want.push({ id, x, y, label, load, size: 34, ...extra });
     const f = now.faults;
     add('users', 0.075, 0.5, world.client, null);
-    if (infra.cdn) add('cdn', 0.27, 0.17, 'CDN', null, { text: '95%' });
-    if (infra.limiter) add('limiter', 0.205, 0.5, 'Limiter', null, { text: infra.limiter === 2 ? '98%' : '85%', size: 30, above: true });
-    if (infra.lb) add('lb', 0.335, 0.5, 'Balancer', null, { size: 30, text: infra.lb === 2 ? 'L7' : 'RR', above: true });
+    if (infra.cdn) add('cdn', 0.27, 0.17, 'CDN', null);
+    if (infra.limiter) add('limiter', 0.205, 0.5, 'Limiter', null, { size: 30, above: true });
+    if (infra.lb) add('lb', 0.335, 0.5, 'Balancer', null, { size: 30, above: true });
 
     // Servers are one cluster of small squares.
     const total = Math.max(now.fleet, infra.servers);
@@ -54,7 +61,7 @@ export function createDiagram(canvas) {
     }
     add('servers', 0.53, 0.5, `${total} server${total > 1 ? 's' : ''}`, now.appUtil, { ghost: true, dy: rows * 11.5 + 2, text: now.alive ? null : 'down' });
 
-    if (infra.cache) add('cache', 0.72, 0.17, `Cache ${Math.round(now.hit * 100)}% hits`, now.cacheUtil, { dead: !!f.cache && infra.cache === 1 });
+    if (infra.cache) add('cache', 0.72, 0.17, 'Cache', now.cacheUtil, { text: `${Math.round(now.hit * 100)}% hits`, dead: !!f.cache && infra.cache === 1 });
     if (infra.queue) add('queue', 0.7, 0.83, 'Queue', now.backlogFull);
     const dbY = world.ai ? 0.8 : 0.5, dead = !!(f.db && !infra.replicas && !infra.shards) || !!(f.zone && !infra.zones);
     for (let i = 0; i < infra.replicas; i++) add(`replica${i}`, 0.9, dbY, '', now.dbUtil, { size: 16, dx: 32, dy: (i - (infra.replicas - 1) / 2) * 21, dead: !!(f.zone && !infra.zones) });
@@ -144,38 +151,39 @@ export function createDiagram(canvas) {
     const x = now.x * width + now.dx * unit, y = now.y * height + now.dy * unit;
     const s = now.size * unit, r = Math.min(9 * unit, s * 0.27);
     ctx.globalAlpha = now.alpha;
-    const small = info.size < 20;
+    const small = info.size < 20, tone = colours[toneOf(info.id)], dead = now.dead > 0.5, level = Math.min(1, now.load);
+    const size = Math.max(12, 12 * unit);
     if (!info.ghost) {
       ctx.beginPath(); ctx.roundRect(x - s / 2, y - s / 2, s, s, r);
-      ctx.fillStyle = mixColour(colours.bg, colours.bg, 0); ctx.fill();
-      if (info.load !== null && now.dead < 0.5) {
-        ctx.save(); ctx.clip();
-        const level = Math.min(1, now.load) * s;
-        ctx.fillStyle = loadColour(now.load); ctx.globalAlpha = now.alpha * (small ? 0.9 : 0.24);
-        ctx.fillRect(x - s / 2, y + s / 2 - level, s, level);
-        ctx.restore();
+      ctx.fillStyle = mixColour(colours.bg, dead ? colours.line : tone, dead ? 0.4 : 0.13); ctx.fill();
+      ctx.strokeStyle = dead || now.load > 1 ? mixColour(colours.bad, colours.bad, 0) : mixColour(colours.bg, tone, 0.5);
+      ctx.lineWidth = dead || now.load > 1 ? 2 : 1.3; ctx.stroke();
+      if (small && !dead) {
+        // Servers and replicas are too small for an icon, so they fill up instead.
+        ctx.save(); ctx.clip(); ctx.fillStyle = now.load < 0.7 ? mixColour(tone, tone, 0) : loadColour(now.load); ctx.fillRect(x - s / 2, y + s / 2 - level * s, s, level * s); ctx.restore();
       }
-      ctx.strokeStyle = now.dead > 0.5 ? mixColour(colours.bad, colours.bad, 0) : info.load === null ? mixColour(colours.ink, colours.ink, 0) : loadColour(now.load);
-      ctx.lineWidth = small ? 1.2 : 1.5; ctx.stroke();
-      if (now.dead > 0.5) {
+      if (!small) {
+        const k = s / 42;
+        ctx.save(); ctx.translate(x - 12 * k, y - (info.load === null ? 12 : 14.5) * k); ctx.scale(k, k);
+        ctx.strokeStyle = mixColour(dead ? colours.soft : tone, colours.bg, 0); ctx.lineWidth = 1.7; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke(icons[info.id]); ctx.restore();
+        if (info.load !== null && !dead) {
+          const w = s * 0.62, h = Math.max(3, 3.2 * unit), top = y + s / 2 - h * 2.2;
+          ctx.beginPath(); ctx.roundRect(x - w / 2, top, w, h, h / 2); ctx.fillStyle = mixColour(colours.bg, tone, 0.3); ctx.fill();
+          if (level > 0.03) { ctx.beginPath(); ctx.roundRect(x - w / 2, top, w * level, h, h / 2); ctx.fillStyle = now.load < 0.7 ? mixColour(tone, tone, 0) : loadColour(now.load); ctx.fill(); }
+        }
+      }
+      if (dead) {
         const c = s * 0.18;
+        ctx.strokeStyle = mixColour(colours.bad, colours.bad, 0);
         ctx.beginPath(); ctx.moveTo(x - c, y - c); ctx.lineTo(x + c, y + c); ctx.moveTo(x + c, y - c); ctx.lineTo(x - c, y + c); ctx.stroke();
       }
     }
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    const size = Math.max(11, 11 * unit);
-    if (!small && !info.ghost && now.dead < 0.5) {
-      const text = info.text ?? (info.load === null ? '' : `${Math.round(Math.min(9.99, info.load) * 100)}%`);
-      ctx.font = `600 ${size}px Geist, system-ui, sans-serif`; ctx.fillStyle = mixColour(colours.ink, colours.ink, 0);
-      ctx.fillText(text, x, y + 0.5);
-      if (info.id === 'users') {
-        ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y - 4 * unit, 4.4 * unit, 0, 7); ctx.stroke();
-        ctx.beginPath(); ctx.arc(x, y + 11 * unit, 8.5 * unit, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke();
-      }
-    }
     if (info.label) {
-      const label = info.ghost ? `${info.label}, ${info.text ?? `${Math.round(Math.min(9.99, info.load) * 100)}%`}` : info.label;
-      ctx.font = `500 ${size}px Geist, system-ui, sans-serif`;
+      // Numbers used to sit inside the tile. They now follow the name.
+      const extra = info.text ?? (info.load === null ? '' : `${Math.round(Math.min(9.99, info.load) * 100)}%`);
+      const label = info.ghost ? `${info.label}, ${info.text ?? `${Math.round(Math.min(9.99, info.load) * 100)}%`}` : extra && extra !== 'RAG' ? `${info.label} ${extra}` : info.label;
+      ctx.font = `500 ${size}px ${FONT}`;
       const half = ctx.measureText(label).width / 2, ly = info.above ? y - s / 2 - 9 * unit : y + (info.ghost ? 0 : s / 2) + 11 * unit;
       const lx = Math.min(width - half - 4, Math.max(half + 4, x));
       ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.strokeStyle = mixColour(colours.bg, colours.bg, 0); ctx.strokeText(label, lx, ly);

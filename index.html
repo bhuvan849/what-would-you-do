@@ -1,9 +1,10 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>What Would You Do?</title>
-<meta name="claude:search" content="A minimal browser game about system design. Build networks on a board: place devices such as load balancers, databases, vector stores and LLMs, connect them, send traffic and trace single requests, across 24 levels and a sandbox. Or run one of four companies for eight weeks through spikes and outages. Includes hands-on lessons. Like a packet tracer or infrastructure tycoon for software architecture.">
+<meta name="claude:search" content="A minimal browser game about system design. Build networks on a board: place devices such as load balancers, databases, vector stores and LLMs, connect them, send traffic and trace single requests, across 24 levels and a sandbox. Or run one of four companies for eight weeks through spikes and outages. Friends can build on one board together or battle. Includes hands-on lessons. Like a packet tracer or infrastructure tycoon for software architecture.">
 <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
+<link rel="preload" href="fonts/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0f1015" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="style.css">
 </head><body>
 <header><h1>What Would You Do?</h1><nav><button id="help" class="text">Guide</button><button id="quit" class="text" hidden>Quit</button></nav></header>
@@ -11,6 +12,7 @@
 <section id="panel"><p>Loading the simulation…</p></section></main>
 <section id="build" aria-label="Build" hidden></section>
 <aside id="coach" role="status" hidden></aside>
+<div id="note" role="status" hidden></div>
 <footer id="bar"></footer>
 <dialog id="guide" aria-label="Guide"></dialog>
 <script type="module" src="src/ui.js"></script>

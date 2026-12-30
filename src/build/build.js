@@ -3,15 +3,14 @@
 
 import { DEVICES, GROUPS, canLink, capacityOf, costOf, newDevice } from './devices.js';
 import { KINDS, freshState, lint, settle, step, trace, weakPoints } from './network.js';
+import { examine, goalList, rupees, share, time } from './goals.js';
+import { diff, merge } from './match.js';
 import { CHAPTERS, LEVELS, TEMPLATES, arrange } from './levels.js';
 import { createBoard } from './board.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const escape = (t) => String(t).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const rupees = (n) => (Math.abs(n) >= 99950 ? `₹${(n / 1e5).toFixed(2)}L` : `₹${(Math.round(n / 100) * 100).toLocaleString('en-IN')}`);
-const time = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
-const share = (x) => `${Math.floor(x * 100 + 1e-6)}%`;
 const icon = (type) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${DEVICES[type].icon}"/></svg>`;
 const KEY = 'uptime-street-build';
 const FLAGS = {
@@ -25,6 +24,8 @@ const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } c
 export const buildProgress = () => LEVELS.filter((l) => store.done[l.id]).length;
 /** What the player has earned on a level, for the map. */
 export const levelState = (id) => ({ done: !!store.done[id], lean: !!store.badges[id]?.lean, tough: !!store.badges[id]?.tough });
+/** The player's own board for a level, if they started one. */
+export const boardOf = (id) => store.boards[id]?.net;
 export const nextLevel = () => LEVELS.find((l) => !store.done[l.id]) ?? LEVELS[0];
 
 const root = $('#build');
@@ -36,7 +37,7 @@ const UI = {
   pause: 'M8 5v14M16 5v14', play: 'M7 4l13 8-13 8z', cable: 'M7 7a3 3 0 1 0 .010 0M17 23a3 3 0 1 0 0-6 3 3 0 0 0 0 6M7 13v2a5 5 0 0 0 5 5h2', copy: 'M8 8h12v12H8zM16 8V4H4v12h4', power: 'M12 3v9M6.500 7a8 8 0 1 0 11 0', trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   level: 'M5 21V4M5 5h13l-3 4 3 4H5', devices: 'M4 4h7v7H4zM17.500 4v7M14 7.500h7M4 14h7v7H4zM14 14h7v7h-7z', inspect: 'M4 7h9M17 7h3M15 4.500v5M4 17h3M11 17h9M9 14.500v5', traffic: 'M3 12h4l3-8 4 16 3-8h4', trace: 'M3 6h18v12H3zM3 7l9 7 9-7',
 };
-root.innerHTML = `<div class="meters" id="meters"></div>
+root.innerHTML = `<div class="strip"><div id="vs" hidden></div><div class="meters" id="meters"></div></div>
   <div class="boardwrap"><canvas id="board" aria-label="Network board. Use the Devices tab to add and select devices without a pointer."></canvas>
     <div class="tools">${[['undo', 'Undo'], ['redo', 'Redo'], ['tidy', 'Tidy up'], ['fit', 'Fit to screen'], ['play', 'Pause']].map(([id, name]) => `<button id="b-${id}" aria-label="${name}" title="${name}">${line(UI[id])}</button>`).join('')}</div>
     <div id="toast" role="status" hidden></div><div id="quick" hidden></div></div>
@@ -47,7 +48,7 @@ const TABS = { level: 'Goals', devices: 'Devices', inspect: 'Inspect', traffic: 
 
 // ---------- The bottom sheet (phones only) ----------
 const phone = matchMedia('(max-width: 879px) and (not ((orientation: landscape) and (max-height: 520px)))');
-const side = $('.side2'), sheetRoom = () => root.clientHeight - $('#meters').offsetHeight - $('.tabs').offsetHeight;
+const side = $('.side2'), sheetRoom = () => root.clientHeight - $('.strip').offsetHeight - $('.tabs').offsetHeight;
 const snaps = () => { const room = sheetRoom(); return { closed: 0, half: Math.round(room * 0.46), full: room - 8 }; };
 function sheet(to, refit = true) {
   if (!s) return;
@@ -105,27 +106,37 @@ function changed() {
   s.issues = lint(s.net);
   s.trace = null; board.follow(null);
   board.show(s.net);
-  store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution };
-  save();
+  if (s.session) {
+    // Playing with others: tell them what changed. Shared boards are not saved.
+    const patch = !s.remote && s.session.patch && diff(s.mirror, s.net);
+    if (patch) s.session.patch(patch);
+    s.mirror = structuredClone(s.net);
+  } else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution }; save(); }
   s.live = step(s.net, s.traffic, s.live?.state ?? freshState(), s.flags);
   board.update(s.live, s.issues);
   meters(); drawTab(); quick(); check();
   $('#b-undo').disabled = !s.past.length; $('#b-redo').disabled = !s.future.length;
 }
+/** Each player numbers new devices from a different hundred, so ids never clash. */
+function freeId(type) {
+  let i = (s.session?.seat ?? 0) * 100 + 1;
+  while (node(`${type}${i}`)) i += 1;
+  return `${type}${i}`;
+}
 function add(type, x, y) {
   if (s.net.nodes.length >= 60) return toast('This board is full at 60 devices.');
-  let i = 1;
-  while (node(`${type}${i}`)) i += 1;
+  const id = freeId(type);
   if (x === undefined) {
     [x, y] = board.centre();
     while (s.net.nodes.some((n) => Math.abs(n.x - x) < 60 && Math.abs(n.y - y) < 70)) { x += 36; y += 78; }
   }
   const byTap = !dragged;
-  const n = newDevice(type, `${type}${i}`, Math.round(x / 6) * 6, Math.round(y / 6) * 6);
+  const n = newDevice(type, id, Math.round(x / 6) * 6, Math.round(y / 6) * 6);
   // If one device is selected and can talk to the new one, cable them.
   const from = typeof s.selected === 'string' && node(s.selected);
+  if (byTap) arrangeNew(n, from);
   edit(() => { s.net.nodes.push(n); if (from && canLink(from.type, type)) s.net.wires.push([from.id, n.id]); });
-  if (byTap) { arrangeNew(n, from); board.fit(); }
+  if (byTap) board.fit();
   toast(from && canLink(from.type, type) ? `${DEVICES[type].name} added and cabled to ${DEVICES[from.type].name.toLowerCase()}.` : `${DEVICES[type].name} added. Select it and drag its + to connect.`);
 }
 /** Put a tapped-in device in free space beside the one it connects to. */
@@ -137,6 +148,7 @@ function arrangeNew(n, from) {
   }
 }
 function connect(a, b) {
+  if (s.custom) return;
   // In connect mode a second tap takes the cable out again.
   if (connected(a, b)) {
     if (s.linking) return edit(() => { s.net.wires = s.net.wires.filter((w) => !(w.includes(a) && w.includes(b))); });
@@ -159,6 +171,8 @@ function remove() {
 function select(what, tab = true) {
   s.selected = what; s.linking = null;
   board.select(what); board.link(null);
+  if (s.custom) { if (typeof what === 'string') s.custom.pick(what); return; }
+  s.session?.point?.({ sel: typeof what === 'string' ? what : null });
   // On a phone, stay on the device list so you can keep adding to the selected one.
   if (what && tab && !(phone.matches && s.tab === 'devices')) s.tab = 'inspect';
   drawTab(); quick();
@@ -170,7 +184,7 @@ function linkMode(on) { s.linking = on ? s.selected : null; board.link(s.linking
 /** The small bar of actions for whatever is selected. */
 function quick() {
   const el = $('#quick'), sel = s.selected, n = typeof sel === 'string' && node(sel);
-  el.hidden = !sel || !!s.trace;
+  el.hidden = !sel || !!s.trace || !!s.custom;
   if (el.hidden) return;
   const act = (name, icon2, label, extra = '') => `<button data-do="${name}" aria-label="${label}" title="${label}" ${extra}>${line(UI[icon2])}</button>`;
   if (s.linking) el.innerHTML = `<p>Tap devices to connect</p><button class="main" data-do="linkdone">Done</button>`;
@@ -188,18 +202,6 @@ function meters() {
   $('#meters').innerHTML = [['Served', share(r.ok), r.ok < 0.995], ['Pages', time(r.ms), r.ms > 400], ...(questions ? [['Resolved', share(r.quality), r.quality < 0.6], ['AI reply', time(r.aiMs), r.aiMs > 8000]] : []), ['A week', rupees(r.cost), false]]
     .map(([name, value, bad]) => `<div>${name}<b class="${bad ? 'bad' : ''}">${value}</b></div>`).join('');
 }
-function goalList() {
-  const g = s.level.goals, r = s.checked;
-  if (!r) return [];
-  return [
-    g.ok && ['Serve every request', share(r.worst.ok), r.worst.ok >= g.ok],
-    g.quality && [`Resolve ${share(g.quality)} of AI requests`, r.last.quality === null ? '0%' : share(r.last.quality), (r.last.quality ?? 0) >= g.quality],
-    g.live && [`Live messages within ${g.live / 1000} seconds`, r.last.kinds.live?.ok ? time(r.last.kinds.live.ms) : 'None arrive', !!r.last.kinds.live?.ok && r.last.kinds.live.ms <= g.live],
-    g.aiMs && [`AI replies under ${g.aiMs / 1000} seconds`, r.last.quality ? time(r.last.aiMs) : 'No replies', !!r.last.quality && r.last.aiMs <= g.aiMs],
-    g.cost && [`Spend at most ${rupees(g.cost)} a week`, rupees(r.last.cost), r.last.cost <= g.cost],
-    g.chaos && ['Survive losing any one device', r.weak.length ? `Depends on ${[...new Set(r.weak.map((n) => DEVICES[n.type].name.toLowerCase()))].slice(0, 2).join(', ')}` : r.worst.ok > 0.9 ? 'Yes' : 'Not yet', !r.weak.length && r.worst.ok > 0.9],
-  ].filter(Boolean);
-}
 function check() {
   clearTimeout(checker);
   if (!s.level) return;
@@ -207,8 +209,10 @@ function check() {
     if (!s) return;
     const l = s.level;
     // Goals always use the level's own traffic, whatever the sliders say.
-    s.checked = { ...settle(s.net, l.traffic, l.flags, l.minutes, l.wave), weak: l.goals.chaos ? weakPoints(s.net, l.traffic, l.flags) : [] };
-    const won = goalList().every((g) => g[2]) && !s.net.nodes.some((n) => n.off);
+    s.checked = examine(l, s.net);
+    const goals = goalList(l, s.checked);
+    s.session?.progress?.({ met: goals.filter((g) => g[2]).length, total: goals.length, price: Math.round(s.checked.last.cost), devices: s.net.nodes.length - 1 });
+    const won = goals.every((g) => g[2]) && !s.net.nodes.some((n) => n.off);
     if (won && !s.won && !s.cheered) { s.cheered = true; s.tab = 'level'; s.fresh = true; if (phone.matches && s.sheet !== 'half') sheet('half'); $('.scroll2').scrollTop = 0; }
     s.won = won;
     if (won) {
@@ -216,7 +220,7 @@ function check() {
       s.par ??= settle(l.solution, l.traffic, l.flags, l.minutes, l.wave).last.cost;
       const weak = l.goals.chaos ? s.checked.weak : weakPoints(s.net, l.traffic, l.flags);
       s.earned = { lean: s.checked.last.cost <= s.par * 1.005, tough: !weak.length };
-      if (!s.shownSolution) {
+      if (!s.shownSolution && !s.session) {
         const had = store.badges[l.id] ?? {};
         store.done[l.id] = true;
         store.badges[l.id] = { lean: had.lean || s.earned.lean, tough: had.tough || s.earned.tough };
@@ -251,6 +255,7 @@ function pulse() {
 
 // ---------- Tabs ----------
 function drawTabs() {
+  $('.tabs').hidden = !!s.custom;
   const names = Object.keys(TABS).filter((t) => t !== 'level' || s.level);
   const html = names.map((t) => `<button role="tab" aria-selected="${s.tab === t}" data-tab="${t}" class="${t === 'level' && s.won ? 'won' : ''}">${line(UI[t])}<span>${TABS[t]}</span></button>`).join('');
   if ($('.tabs', root).innerHTML !== html) $('.tabs', root).innerHTML = html;
@@ -261,13 +266,22 @@ function drawTab() {
   if (s.tab === 'inspect') liveStats();
 }
 function levelTab() {
+  if (s.custom) return s.custom.html();
   const l = s.level, i = LEVELS.indexOf(l);
+  const list = `<ul class="goals">${(s.checked ? goalList(l, s.checked) : []).map(([text, now, met]) => `<li class="${met ? 'met' : ''}"><span>${text}</span><b>${now}</b></li>`).join('')}</ul>`;
+  if (s.session?.battle) {
+    return `<h2>${l.name}</h2><p>${l.text}</p>${list}<p class="soft">${s.won ? 'Everything works. Use the time left to survive two attacks: add spares, and keep it cheap.' : 'Next, your rival attacks this system twice. Leave room for things to break.'}</p><div class="helpers"><button class="main" data-do="finish">Finish early</button><button class="link" data-do="reset">Start over</button></div>`;
+  }
   const chapter = CHAPTERS.find((c) => c.levels.includes(l.id)), best = levelState(l.id), pop = s.fresh ? 'pop' : '';
   s.fresh = false;
   const badge = (name, line2, now, ever) => `<li class="${now ? 'on' : ever ? 'had' : ''}"><i></i><b>${name}</b><span>${line2}</span></li>`;
-  const solved = s.won ? `<div class="tip ${pop}"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3>${s.shownSolution || !s.earned ? '' : `<ul class="badges">${badge('Working', 'All goals met', true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`}<p>${l.why}</p><div class="actions">${LEVELS[i + 1] ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}<button class="link" data-do="leave">Level map</button></div></div>` : '';
-  return `${solved}<p class="soft">${chapter.name}, level ${i + 1} of ${LEVELS.length}</p><h2>${l.name}</h2><p>${l.text}</p>
-    <ul class="goals">${goalList().map(([text, now, met]) => `<li class="${met ? 'met' : ''}"><span>${text}</span><b>${now}</b></li>`).join('')}</ul>
+  const solved = s.won ? `<div class="tip ${pop}"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3>${s.shownSolution || !s.earned ? '' : `<ul class="badges">${badge('Working', 'All goals met', true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`}<p>${l.why}</p><div class="actions">${LEVELS[i + 1] && !s.session ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}${s.shownSolution || s.session ? '' : '<button class="link" data-do="challenge">Challenge a friend</button>'}<button class="link" data-do="leave">${s.session ? 'Back to the room' : 'Level map'}</button></div></div>` : '';
+  // Somebody sent a link: show their result as the one to beat.
+  const cost = s.checked?.last.cost ?? 0, size = s.net.nodes.length - 1, rival = s.rival;
+  const beat = rival && s.won && !s.shownSolution ? (cost < rival.cost - 50 ? `You beat ${rival.name} by ${rupees(rival.cost - cost)} a week.` : cost <= rival.cost + 50 ? (size < rival.devices ? `Same cost as ${rival.name}, with fewer devices. You win.` : `Level with ${rival.name}. Find a cheaper way to win.`) : `It works, but ${rival.name} did it for ${rupees(cost - rival.cost)} less.`) : null;
+  const dare = rival ? `<p class="dare">${beat ?? `${rival.name} solved this for <b>${rupees(rival.cost)}</b> a week with <b>${rival.devices}</b> devices. Beat that.`}</p>` : '';
+  return `${solved}${dare}<p class="soft">${chapter.name}, level ${i + 1} of ${LEVELS.length}</p><h2>${l.name}</h2><p>${l.text}</p>
+    ${list}
     <div class="helpers"><button class="link" data-do="reset">Start over</button>${s.won ? '' : '<button class="link" data-do="solution">Show a solution</button>'}</div>`;
 }
 function devicesTab() {
@@ -352,14 +366,15 @@ function playButton() { const b = $('#b-play'), name = s.playing ? 'Pause' : 'Ru
 // ---------- Input ----------
 const load = (net, tidy = true) => { remember(); s.net = structuredClone(net); if (tidy) arrange(s.net, board.aspect()); s.selected = null; board.select(null); s.live = null; changed(); board.fit(); quick(); };
 const ACTIONS = {
+  finish: () => s.session.finish(),
+  challenge: () => s.onChallenge?.({ id: s.id, cost: s.checked.last.cost, devices: s.net.nodes.length - 1 }),
   link: () => linkMode(true), linkdone: () => linkMode(false),
   remove, hop, leave: () => leave(),
   power: () => edit(() => { const n = node(s.selected); n.off = !n.off; }),
   copy: () => {
     const from = node(s.selected);
     edit(() => {
-      let i = 1; while (node(`${from.type}${i}`)) i += 1;
-      const n = { ...structuredClone(from), id: `${from.type}${i}`, x: from.x + 12, y: from.y + 96, off: false };
+      const n = { ...structuredClone(from), id: freeId(from.type), x: from.x + 12, y: from.y + 96, off: false };
       s.net.nodes.push(n);
       s.net.wires.push(...s.net.wires.filter((w) => w.includes(from.id)).map((w) => w.map((id) => (id === from.id ? n.id : id))));
     });
@@ -408,6 +423,7 @@ root.addEventListener('click', ({ target }) => {
   const b = target.closest('button');
   if (!b || b.disabled) return;
   const d = b.dataset;
+  if (d.custom) { s.custom?.act(d.custom); return; }
   if (d.tab) {
     // Tapping the open tab again puts the sheet away.
     if (phone.matches) sheet(s.sheet === 'closed' ? 'half' : s.tab === d.tab ? 'closed' : s.sheet);
@@ -419,7 +435,7 @@ root.addEventListener('click', ({ target }) => {
   if (d.cfg) edit(() => { node(s.selected).cfg[d.cfg] = Number(d.v); });
   if (d.wire) { if (connected(s.selected, d.wire)) edit(() => { s.net.wires = s.net.wires.filter((w) => !(w.includes(s.selected) && w.includes(d.wire))); }); else connect(s.selected, d.wire); }
   if (d.send) send(d.send);
-  if (d.flag) { s.flags = { ...s.flags, [d.flag]: !s.flags[d.flag] }; changed(); }
+  if (d.flag) { s.flags = { ...s.flags, [d.flag]: !s.flags[d.flag] }; s.session?.setting?.({ traffic: s.traffic, flags: s.flags }); changed(); }
   if (d.template) { const t = TEMPLATES.find((x) => x.id === d.template); s.traffic = { ...t.traffic }; s.flags = {}; load(t.net); toast(`Loaded: ${t.name}. Undo brings your board back.`); }
 });
 root.addEventListener('input', ({ target }) => {
@@ -427,7 +443,8 @@ root.addEventListener('input', ({ target }) => {
   if (!k) return;
   s.traffic = { ...s.traffic, [k]: Math.round((target.value / 100) ** 2 * LIMITS[k]) };
   target.previousElementSibling.textContent = s.traffic[k].toLocaleString('en-IN');
-  store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution }; save();
+  if (s.session) s.session.setting?.({ traffic: s.traffic, flags: s.flags });
+  else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution }; save(); }
 });
 // Drag a device out of the palette. A plain tap still adds it to the middle.
 let dragged = false;
@@ -451,7 +468,7 @@ root.addEventListener('pointerdown', (e) => {
   addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 });
 addEventListener('keydown', (e) => {
-  if (!s || /INPUT|TEXTAREA/.test(e.target.tagName) || document.querySelector('dialog[open]')) return;
+  if (!s || s.custom || /INPUT|TEXTAREA/.test(e.target.tagName) || document.querySelector('dialog[open]')) return;
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); remove(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) travel(s.future, s.past); else travel(s.past, s.future); }
   if (e.key === 'Escape') select(null);
@@ -464,22 +481,32 @@ $('#b-play').onclick = () => { s.playing = !s.playing; s.trace = null; playButto
 
 let leave = () => {};
 /** Open a level by id, or the sandbox with id "sandbox". */
-export function openBuild(id, onLeave) {
+/**
+ * Extras: `net` a board to start from, `session` hooks for playing with others,
+ * `custom` a read-only board with its own panel, `rival` a result to beat.
+ */
+export function openBuild(id, onLeave, { net, traffic, flags, session = null, custom = null, rival = null, onChallenge } = {}) {
+  closeBuild();
   leave = onLeave;
-  const level = LEVELS.find((l) => l.id === id), saved = store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
+  const level = LEVELS.find((l) => l.id === id), saved = session || custom ? null : store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
   root.hidden = false;
   document.body.classList.add('building');
   board ??= createBoard($('#board'), {
-    select, selectWire: (w) => select(w), connect, beforeMove: remember, moved: changed,
+    select, selectWire: (w) => select(w), connect, beforeMove: remember, moved: changed, hover: (x, y) => s?.session?.point?.({ x, y }),
   });
   s = {
-    id, level, net: structuredClone(saved?.net ?? base.start), traffic: level ? { ...level.traffic } : { ...(saved?.traffic ?? base.traffic) }, flags: { ...(level ? level.flags : saved?.flags) },
+    id, level, net: structuredClone(net ?? saved?.net ?? base.start), traffic: { ...(level ? level.traffic : traffic ?? saved?.traffic ?? base.traffic) }, flags: { ...(level ? level.flags : flags ?? saved?.flags) },
+    session, custom, rival, onChallenge, remote: true, mirror: null,
     past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, shownSolution: !!saved?.shown, sheet: 'half', par: null, earned: null, fresh: false,
   };
-  board.select(null); board.link(null); board.clear(); board.show(s.net);
+  board.select(null); board.link(null); board.clear(); board.show(s.net); board.freeze(!!custom); board.guests([]);
+  root.classList.toggle('viewing', !!custom);
+  $('#vs').hidden = !session && !custom;
   changed(); playButton();
   sheet('half', false);
-  if (!saved) arrange(s.net, board.aspect()); // again, now that the sheet's size is known
+  // A shared board keeps its host's layout. Any other new one is fitted to this screen.
+  if (!saved && !net) arrange(s.net, board.aspect());
+  s.mirror = structuredClone(s.net); s.remote = false;
   board.start(); board.fit(true); pulse();
   $('.scroll2').scrollTop = 0;
 }
@@ -491,3 +518,31 @@ export function closeBuild() {
   root.hidden = true;
   document.body.classList.remove('building');
 }
+
+// ---------- Hooks for playing with others (used by friends.js) ----------
+export const currentBoard = () => s && { net: structuredClone(s.net), traffic: { ...s.traffic }, flags: { ...s.flags } };
+/** Apply somebody else's patch. Their work also enters our undo history, so undo only takes back our own. */
+export function applyPatch(patch, message) {
+  if (!s) return;
+  let clean;
+  try { clean = readDesign(JSON.stringify({ net: merge(s.net, patch) })); } catch { return; }
+  // Keep only what survived the checks, so nothing unchecked reaches the undo history.
+  patch = clean && diff(s.net, clean.net);
+  if (!patch) return;
+  const rebase = (list) => list.map((old) => JSON.stringify(merge(JSON.parse(old), patch)));
+  s.net = clean.net; s.past = rebase(s.past); s.future = rebase(s.future);
+  if (typeof s.selected === 'string' && !node(s.selected)) select(null);
+  s.remote = true; changed(); s.remote = false;
+  if (message) toast(message);
+}
+export function applySettings({ traffic, flags }) {
+  const clean = readDesign(JSON.stringify({ net: s.net, traffic, flags }));
+  if (!s || s.level || !clean) return;
+  s.traffic = clean.traffic; s.flags = clean.flags;
+  s.remote = true; changed(); s.remote = false;
+}
+export const showGuests = (list) => board?.guests(list);
+export const markDevices = (ids) => board?.mark(ids);
+export const redrawPanel = () => s && drawTab();
+/** The strip above the board: who is here, or the battle clock. */
+export const setStrip = (html) => { const el = $('#vs'); if (el.innerHTML !== html) el.innerHTML = html; };

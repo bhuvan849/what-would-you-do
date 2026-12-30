@@ -8,8 +8,11 @@ import { LEVELS, STARTS, WEEKS, WORLDS, buildEvents, companyValue, fairSeed, lev
 import { createDiagram } from './diagram.js';
 import { morphChart, setProgress, slowestOf, weekChart } from './chart.js';
 import { clock, diagnosis, incidentLog } from './story.js';
-import { buildProgress, closeBuild, levelState, nextLevel, openBuild } from './build/build.js';
+import { boardOf, buildProgress, closeBuild, levelState, nextLevel, openBuild } from './build/build.js';
 import { CHAPTERS as BUILD_CHAPTERS, LEVELS as BUILD_LEVELS } from './build/levels.js';
+import { diff, readHash } from './build/match.js';
+import { DEVICES } from './build/devices.js';
+import { challenge, connectUi, friends, inRoom, joinFromLink, leaveRoom, quitFriends } from './friends.js';
 import { CHAPTERS, COACH, practiceEvents, practiceState, testLoad, tryLesson } from './tutorial.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -19,7 +22,7 @@ const calmMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const diagram = createDiagram($('#diagram'));
 const KEY = 'uptime-street-2';
 const FRESH = { screen: 'builds', worldId: 'food', startId: 'lean', levelId: 'senior', state: null, plan: null, before: null, trial: null, history: [], chapter: 0, lesson: 0, attempt: null, slider: 1, done: {}, coach: 0, buildId: 'first' };
-const SCREENS = { home, builds, build, lessons, learn, plan, report, end };
+const SCREENS = { home, builds, build, friends: () => { showStats(null); backdrop('Two architects, one system'); (friendsView ?? friends)(); }, shared: () => sharedBoard(), lessons, learn, plan, report, end };
 
 let game = { ...FRESH };
 let session = 0; // goes up on every screen change, so old timers know to stop
@@ -54,7 +57,8 @@ function glide(el, to, format) {
 
 // ---------- Shell ----------
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(game)); } catch { /* private mode */ }
+  // Shared play lives in memory, so a reload returns to the Friends screen.
+  try { localStorage.setItem(KEY, JSON.stringify(game.screen === 'shared' ? { ...game, screen: 'friends' } : game)); } catch { /* private mode */ }
 }
 function go(screen, change = {}) {
   session += 1;
@@ -99,10 +103,10 @@ function describe(world, r) {
 }
 
 // ---------- Home ----------
-const MENUS = ['builds', 'lessons', 'home'];
+const MENUS = ['builds', 'lessons', 'home', 'friends'];
 /** The three ways to play, shown at the top of each menu screen. */
-const modes = (active) => `<nav class="modes" aria-label="Ways to play">${[['lessons', 'Learn'], ['builds', 'Build'], ['home', 'Company']].map(([id, name]) => `<button data-mode="${id}" ${id === active ? 'aria-current="page"' : ''}>${name}</button>`).join('')}</nav>`;
-document.addEventListener('click', ({ target }) => { const id = target.closest('[data-mode]')?.dataset.mode; if (id && id !== game.screen) go(id === 'sandbox' ? 'build' : id, id === 'sandbox' ? { buildId: 'sandbox' } : {}); });
+const modes = (active) => `<nav class="modes" aria-label="Ways to play">${[['lessons', 'Learn'], ['builds', 'Build'], ['home', 'Company'], ['friends', 'Friends']].map(([id, name]) => `<button data-mode="${id}" ${id === active ? 'aria-current="page"' : ''}>${name}</button>`).join('')}</nav>`;
+document.addEventListener('click', ({ target }) => { const id = target.closest('[data-mode]')?.dataset.mode; if (id === 'friends') friendsView = null; if (id && id !== game.screen) go(id === 'sandbox' ? 'build' : id, id === 'sandbox' ? { buildId: 'sandbox' } : {}); });
 
 const DEMOS = [{}, { servers: 2, lb: 1 }, { servers: 4, lb: 2, cache: 1, cdn: 1 }, { servers: 6, lb: 2, cache: 2, cdn: 1, db: 3, replicas: 2, queue: 1, limiter: 1, context: 1 }];
 function home() {
@@ -167,17 +171,27 @@ function home() {
 }
 
 // ---------- Build levels and sandbox ----------
-function builds() {
-  showStats(null);
+/** A busy example system behind the menus. */
+function backdrop(words) {
   const world = worldOf('support'), infra = setup({ servers: 4, lb: 2, cache: 1, limiter: 1, context: 1, model: 1, agent: 1, db: 2, replicas: 1 });
   diagram.set(world, infra, tick(world, infra, trafficFor(world, 60000)));
-  caption.textContent = 'Web and AI, one system';
+  caption.textContent = words;
+}
+function builds() {
+  showStats(null);
+  backdrop('Web and AI, one system');
   const next = nextLevel().id, total = buildProgress();
   let number = 0;
+  // Each level shows the shape of its system: the player's own once started.
+  const sketch = (net) => {
+    const xs = net.nodes.map((n) => n.x), ys = net.nodes.map((n) => n.y), x0 = Math.min(...xs), y0 = Math.min(...ys), k = Math.min(76 / Math.max(1, Math.max(...xs) - x0), 34 / Math.max(1, Math.max(...ys) - y0), 0.26);
+    const dx = (90 - (Math.max(...xs) - x0) * k) / 2, dy = (46 - (Math.max(...ys) - y0) * k) / 2, at = new Map(net.nodes.map((n) => [n.id, [(n.x - x0) * k + dx, (n.y - y0) * k + dy]]));
+    return `<svg class="sketch" viewBox="0 0 90 46" aria-hidden="true">${net.wires.filter((w) => at.has(w[0]) && at.has(w[1])).map(([a, b]) => `<path d="M${at.get(a).map((v) => v.toFixed(1))}L${at.get(b).map((v) => v.toFixed(1))}"/>`).join('')}${net.nodes.map((n) => { const [x, y] = at.get(n.id); return `<rect class="g-${n.type === 'client' ? 'compute' : DEVICES[n.type].group.toLowerCase()}" x="${(x - 4).toFixed(1)}" y="${(y - 4).toFixed(1)}" width="8" height="8" rx="2.4"/>`; }).join('')}</svg>`;
+  };
   const node = (id) => {
     const l = BUILD_LEVELS.find((x) => x.id === id), got = levelState(id);
     number += 1;
-    return `<li class="${got.done ? 'done' : ''} ${id === next && total < BUILD_LEVELS.length ? 'next' : ''}"><button data-level-id="${id}"><i>${got.done ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.500l4 4 8-9"/></svg>' : number}</i><b>${l.name}</b>${got.done ? `<span class="pins" aria-label="${got.lean ? 'Lean. ' : ''}${got.tough ? 'Tough.' : ''}"><u class="${got.lean ? 'on' : ''}">Lean</u><u class="${got.tough ? 'on' : ''}">Tough</u></span>` : id === next ? '<span class="soft">Next</span>' : '<span></span>'}</button></li>`;
+    return `<li class="${got.done ? 'done' : ''} ${id === next && total < BUILD_LEVELS.length ? 'next' : ''}"><button data-level-id="${id}"><i>${got.done ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.500l4 4 8-9"/></svg>' : number}</i> <b>${l.name}${got.done ? `<span class="pins" aria-label="${got.lean ? 'Lean. ' : ''}${got.tough ? 'Tough.' : ''}"><u class="${got.lean ? 'on' : ''}">Lean</u><u class="${got.tough ? 'on' : ''}">Tough</u></span>` : ''}</b>${sketch(boardOf(id) ?? l.start)}</button></li>`;
   };
   panel.innerHTML = `${modes('builds')}<div><h2>Build it, then try to break it</h2><p class="lead">Put devices on a board, connect them, and send real traffic through. Web and AI in one system.</p></div>
     <button class="learncard" data-mode="sandbox"><b>Sandbox</b><span>Every device, any traffic, no goals. Break things on purpose.</span></button>
@@ -188,8 +202,40 @@ function builds() {
 function build() {
   showStats(null);
   panel.innerHTML = '<p></p>';
-  openBuild(game.buildId, () => go('builds'));
+  openBuild(game.buildId, () => go('builds'), { rival: game.rival?.id === game.buildId ? game.rival : null, onChallenge: challenge });
 }
+
+// ---------- Friends ----------
+let friendsView = null, sharedBoard = () => {};
+/** Copy text, and say so on the button or in a passing note. */
+async function copy(text, button, words) {
+  let ok = true;
+  try { await navigator.clipboard.writeText(text); } catch { ok = false; }
+  if (button) { const old = button.textContent; button.textContent = ok ? words : 'Copy it from below'; setTimeout(() => { button.textContent = old; }, 2200); }
+  if (!ok || !button) note(ok ? words : text);
+}
+let noteTimer;
+function note(text) {
+  const el = $('#note');
+  clearTimeout(noteTimer);
+  el.textContent = text; el.hidden = false;
+  noteTimer = setTimeout(() => { el.hidden = true; }, text.length > 60 ? 12000 : 2800);
+}
+connectUi({
+  panel, modes, setBar, copy, diff, screen: () => game.screen,
+  go: (screen, view = null) => { friendsView = view; go(screen); },
+  build: (open) => { sharedBoard = () => { showStats(null); panel.innerHTML = '<p></p>'; open(); }; go('shared'); },
+});
+/** Links into the game: #join-CODE opens a room, #vs-... is a challenge. */
+function followLink() {
+  const to = readHash(location.hash, BUILD_LEVELS);
+  if (!to) return false;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (to.join) joinFromLink(to.join);
+  else go('build', { buildId: to.challenge.id, rival: to.challenge });
+  return true;
+}
+addEventListener('hashchange', followLink);
 
 // ---------- Tutorial ----------
 const TOTAL = CHAPTERS.reduce((n, c) => n + c.lessons.length, 1); // plus the practice game
@@ -621,12 +667,13 @@ guide.innerHTML = `<div class="top"><h2>Guide</h2><button class="text" id="close
 $('#help').onclick = () => guide.showModal();
 $('#close').onclick = () => guide.close();
 guide.onclick = (e) => e.target === guide && guide.close();
-$('#quit').onclick = () => go(game.screen === 'build' ? 'builds' : game.screen === 'learn' || game.state?.practice ? 'lessons' : 'home', game.state?.practice ? { state: null, plan: null } : {});
+$('#quit').onclick = () => { if (game.screen === 'shared') { quitFriends(); friendsView = null; go('friends'); return; } go(game.screen === 'build' ? 'builds' : game.screen === 'learn' || game.state?.practice ? 'lessons' : 'home', game.state?.practice ? { state: null, plan: null } : {}); };
 
 function boot(live) {
   let saved = live;
   try { saved ??= JSON.parse(localStorage.getItem(KEY)); } catch { /* nothing saved */ }
   game = { ...FRESH, ...saved };
+  if (followLink()) return;
   try { SCREENS[game.screen](); $('#quit').hidden = MENUS.includes(game.screen); document.body.classList.toggle('menu', MENUS.includes(game.screen)); } catch { game = { ...FRESH }; builds(); }
 }
 const hot = window.claude?.hot;
