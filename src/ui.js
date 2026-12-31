@@ -21,7 +21,7 @@ const stage = $('#stage'), panel = $('#panel'), bar = $('#bar'), stats = $('#sta
 const calmMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const diagram = createDiagram($('#diagram'));
 const KEY = 'uptime-street-2';
-const FRESH = { screen: 'builds', worldId: 'food', startId: 'lean', levelId: 'senior', state: null, plan: null, before: null, trial: null, history: [], chapter: 0, lesson: 0, attempt: null, slider: 1, done: {}, coach: 0, buildId: 'first' };
+const FRESH = { screen: 'builds', worldId: 'food', startId: 'lean', levelId: 'senior', state: null, plan: null, before: null, trial: null, history: [], tips: 3, tip: null, chapter: 0, lesson: 0, attempt: null, slider: 1, done: {}, coach: 0, buildId: 'first' };
 const SCREENS = { home, builds, build, friends: () => { showStats(null); backdrop('Two architects, one system'); (friendsView ?? friends)(); }, shared: () => sharedBoard(), lessons, learn, plan, report, end };
 
 let game = { ...FRESH };
@@ -146,7 +146,7 @@ function home() {
     setTimeout(() => {
       const seed = fairSeed(worldId, startId, game.levelId);
       const state = newGame(worldId, startId, game.levelId, seed);
-      go('plan', { worldId, startId, state, plan: { ...state.infra }, before: null, history: [] });
+      go('plan', { worldId, startId, state, plan: { ...state.infra }, before: null, history: [], tips: 3, tip: null });
     }, 30);
   };
   panel.onclick = ({ target }) => {
@@ -431,6 +431,7 @@ function plan() {
   let test = 1;
 
   panel.innerHTML = `<section class="news" aria-label="This week">${newsItem(event)}${event.second ? `<hr>${event.hidden ? '<h3>Something else</h3><p>There will be one more incident this week. You do not get to know which.</p>' : newsItem(event.second)}` : ''}</section>
+    <div id="advice"></div>
     ${next ? `<p class="soft">Next week: ${next.title}</p>` : ''}
     <div id="loadtest"><label for="test">Load test at <b id="times">1×</b> your normal peak</label><input type="range" id="test" min="1" max="6" step="0.5" value="1"></div>
     ${groups.map((g) => `<div class="group"><h3>${g}</h3>${parts.filter((p) => p.group === g).map((p) => partRow(p, game.plan)).join('')}</div>`).join('')}`;
@@ -446,6 +447,20 @@ function plan() {
     glide($('#cost'), normal.running + normal.metered, rupees);
     $('#days').innerHTML = `${left} of ${state.effort} days left <span class="pips">${Array.from({ length: state.effort }, (_, i) => `<i class="${i < left ? 'on' : ''}"></i>`).join('')}</span><br>Normal week: ${normal.profit >= 0 ? 'profit' : 'loss'} ${rupees(Math.abs(normal.profit))}`;
   };
+  // Three times per company, a senior colleague looks at the plan. They see the news you see, not surprises.
+  const advise = () => {
+    const known = event.hidden ? { ...event, windows: event.windows.filter((w) => !event.second.windows.includes(w)) } : event;
+    const infra = game.plan, seen = simulateWeek(world, state, infra, known).report, best = bestAlternative(world, state, infra, known);
+    const move = best ? advice(best, infra)[0].replace(/ would have been better$/, '') : null;
+    if (move) game.tips -= 1; // no charge for "leave it alone"
+    game.tip = { week: state.week, text: `${diagnosis(seen, world, infra).replace('The worst moment was', 'Run it like this, and the worst moment would be').replace('failed because', 'fail because').replace(' was at ', ' is at ').replace(' were at ', ' are at ').replace('Every request was served', 'Every request would be served')} ${move ? `${move} is the change that helps most right now.` : 'I would not change anything else.'}` };
+    save(); showTip();
+  };
+  const showTip = () => {
+    const tip = game.tip?.week === state.week ? game.tip : null;
+    $('#advice').innerHTML = `${tip ? `<div class="hint" role="status"><p>${tip.text}</p></div>` : ''}${state.practice ? '' : `<button class="link" id="ask" ${game.tips > 0 ? '' : 'disabled'}>${game.tips > 0 ? `${tip ? 'Ask again' : 'Ask a senior engineer'}, ${game.tips} left` : 'No advice left for this company'}</button>`}`;
+    if ($('#ask')) $('#ask').onclick = advise;
+  };
   $('#test').oninput = ({ target }) => { test = Number(target.value); coachTest = test; $('#times').textContent = `${test}×`; refresh(); coach(); };
   coachTest = 1;
   panel.onclick = ({ target }) => {
@@ -454,6 +469,7 @@ function plan() {
   };
   showStats(state);
   refresh();
+  showTip();
   coachEnters();
 }
 
@@ -643,7 +659,7 @@ function end() {
   caption.textContent = 'Your final architecture';
   setBar('Same events, new decisions', 'Try again', () => {
     const fresh = newGame(state.worldId, state.startId, state.levelId, state.seed);
-    go('plan', { state: fresh, plan: { ...fresh.infra }, before: null, history: [] });
+    go('plan', { state: fresh, plan: { ...fresh.infra }, before: null, history: [], tips: 3, tip: null });
   });
   setTimeout(() => {
     const rival = companyValue(rivalRun(state.worldId, state.startId, state.levelId, state.seed));

@@ -10,24 +10,60 @@ export function make(devices, wires, cfg = {}) {
 }
 
 /**
- * Tidy layout: left to right by job. `aspect` is the board's width divided by
- * its height. On a narrow board, neighbouring columns merge so devices stay big.
+ * Tidy layout for a board of `width` by `height`. Devices go left to right by
+ * job and every column is centred, so a simple chain is a straight line.
+ * Columns only merge when the devices would otherwise have to shrink.
  */
-export function arrange(net, aspect = 1.7) {
+export function arrange(net, { width = 900, height = 520 } = {}) {
   const byRank = new Map();
   for (const n of net.nodes) { const r = DEVICES[n.type].rank; byRank.set(r, [...(byRank.get(r) ?? []), n]); }
-  const columns = [...byRank.keys()].sort((a, b) => a - b).map((r) => byRank.get(r));
-  const shape = (c) => ((c.length - 1) * 132 + 130) / ((Math.max(...c.map((x) => x.length)) - 1) * 104 + 130);
-  while (columns.length > 2 && shape(columns) > aspect * 1.15) {
-    let best = 1; // never merge the users' column
-    for (let k = 1; k < columns.length - 1; k++) if (columns[k].length + columns[k + 1].length < columns[best].length + columns[best + 1]?.length) best = k;
-    columns.splice(best, 2, [...columns[best], ...columns[best + 1]]);
+  let columns = [...byRank.keys()].sort((a, b) => a - b).map((r) => byRank.get(r));
+  const X = 132, Y = 104, scale = (c) => Math.min(width / ((c.length - 1) * X + 124), height / ((Math.max(...c.map((x) => x.length)) - 1) * Y + 124));
+  while (columns.length > 2 && scale(columns) < 0.98) {
+    // Try every pair of neighbours (never the users) and keep the one that helps most.
+    let best = null;
+    for (let k = 1; k < columns.length - 1; k++) {
+      const next = columns.toSpliced(k, 2, [...columns[k], ...columns[k + 1]]);
+      if (!best || scale(next) > scale(best) + 1e-6 || (scale(next) > scale(best) - 1e-6 && next[k].length < Math.max(...best.map((c) => c.length)))) best = next;
+    }
+    if (!best || scale(best) <= scale(columns)) break;
+    columns = best;
   }
-  columns.forEach((list, i) => list.forEach((n, j) => {
-    // Stagger tall columns, so cables between their own devices stay visible.
-    n.x = i * 132 + (list.length > 2 ? (j % 2 ? 22 : -22) : 0);
-    n.y = (j - (list.length - 1) / 2) * 104 + (i % 2 ? 14 : -14);
-  }));
+
+  const near = new Map(net.nodes.map((n) => [n.id, []])), at = new Map(net.nodes.map((n) => [n.id, n]));
+  for (const [a, b] of net.wires) if (at.has(a) && at.has(b)) { near.get(a).push(at.get(b)); near.get(b).push(at.get(a)); }
+  // Use spare width for air between columns.
+  const gap = Math.round(Math.max(X, Math.min(196, (width / Math.min(1.2, scale(columns)) - 150) / Math.max(1, columns.length - 1))));
+  const place = () => columns.forEach((list, i) => {
+    const inner = list.some((n) => near.get(n.id).some((m) => list.includes(m)));
+    list.forEach((n, j) => { n.x = i * gap + (inner && list.length > 2 ? (j % 2 ? 24 : -24) : 0); n.y = (j - (list.length - 1) / 2) * Y; });
+  });
+  place();
+  // Order each column by where its neighbours sit, so cables cross less.
+  for (let round = 0; round < 4; round++) {
+    for (const list of columns) {
+      const pull = new Map(list.map((n) => { const m = near.get(n.id).filter((x) => !list.includes(x)); return [n, m.length ? m.reduce((t, x) => t + x.y, 0) / m.length : n.y]; }));
+      list.sort((a, b) => pull.get(a) - pull.get(b));
+    }
+    place();
+  }
+  // A device sitting on somebody else's cable steps aside, a whole row's half at a time.
+  for (let round = 0; round < 6; round++) {
+    let moved = false;
+    for (const [a, b] of net.wires) {
+      const p = at.get(a), q = at.get(b);
+      if (!p || !q || Math.abs(p.x - q.x) < gap * 1.2) continue;
+      for (const n of net.nodes) {
+        if (n === p || n === q || n.x <= Math.min(p.x, q.x) + 30 || n.x >= Math.max(p.x, q.x) - 30) continue;
+        const y = p.y + ((q.y - p.y) * (n.x - p.x)) / (q.x - p.x);
+        if (Math.abs(n.y - y) > 40) continue;
+        const list = columns.find((c) => c.includes(n)), way = DEVICES[n.type].group === 'Edge' || n.y < y ? -1 : 1;
+        for (const m of list) if (way < 0 ? m.y <= n.y : m.y >= n.y) m.y += way * 52;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
   return net;
 }
 

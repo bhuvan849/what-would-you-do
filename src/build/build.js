@@ -5,6 +5,7 @@ import { DEVICES, GROUPS, canLink, capacityOf, costOf, newDevice } from './devic
 import { KINDS, freshState, lint, settle, step, trace, weakPoints } from './network.js';
 import { examine, goalList, rupees, share, time } from './goals.js';
 import { diff, merge } from './match.js';
+import { applyStep, diagnose, nextStep } from './hints.js';
 import { CHAPTERS, LEVELS, TEMPLATES, arrange } from './levels.js';
 import { createBoard } from './board.js';
 
@@ -34,12 +35,13 @@ let board, s = null, timer, checker, toastTimer; // s = everything about the ope
 const line = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
 const UI = {
   undo: 'M9 7L4 12l5 5M4 12h10a6 6 0 0 1 6 6', redo: 'M15 7l5 5-5 5M20 12H10a6 6 0 0 0-6 6', tidy: 'M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v5H4zM14 15h6v5h-6z', fit: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  hint: 'M9 18h6M10 21h4M8.500 15c-2-1.300-3-3.300-3-5.500a6.500 6.500 0 0 1 13 0c0 2.200-1 4.200-3 5.500zM12 15v-4',
   pause: 'M8 5v14M16 5v14', play: 'M7 4l13 8-13 8z', cable: 'M7 7a3 3 0 1 0 .010 0M17 23a3 3 0 1 0 0-6 3 3 0 0 0 0 6M7 13v2a5 5 0 0 0 5 5h2', copy: 'M8 8h12v12H8zM16 8V4H4v12h4', power: 'M12 3v9M6.500 7a8 8 0 1 0 11 0', trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   level: 'M5 21V4M5 5h13l-3 4 3 4H5', devices: 'M4 4h7v7H4zM17.500 4v7M14 7.500h7M4 14h7v7H4zM14 14h7v7h-7z', inspect: 'M4 7h9M17 7h3M15 4.500v5M4 17h3M11 17h9M9 14.500v5', traffic: 'M3 12h4l3-8 4 16 3-8h4', trace: 'M3 6h18v12H3zM3 7l9 7 9-7',
 };
 root.innerHTML = `<div class="strip"><div id="vs" hidden></div><div class="meters" id="meters"></div></div>
   <div class="boardwrap"><canvas id="board" aria-label="Network board. Use the Devices tab to add and select devices without a pointer."></canvas>
-    <div class="tools">${[['undo', 'Undo'], ['redo', 'Redo'], ['tidy', 'Tidy up'], ['fit', 'Fit to screen'], ['play', 'Pause']].map(([id, name]) => `<button id="b-${id}" aria-label="${name}" title="${name}">${line(UI[id])}</button>`).join('')}</div>
+    <div class="tools">${[['undo', 'Undo'], ['redo', 'Redo'], ['tidy', 'Tidy up'], ['fit', 'Fit to screen'], ['hint', 'Hint'], ['play', 'Pause']].map(([id, name]) => `<button id="b-${id}" aria-label="${name}" title="${name}">${line(UI[id])}</button>`).join('')}</div>
     <div id="toast" role="status" hidden></div><div id="quick" hidden></div></div>
   <div class="side2"><button class="grab" id="grab" aria-label="Open or close the panel"></button><div class="scroll2"><div id="tab" role="tabpanel"></div></div></div>
   <div class="tabs" role="tablist"></div>`;
@@ -105,13 +107,14 @@ function travel(from, to) {
 function changed() {
   s.issues = lint(s.net);
   s.trace = null; board.follow(null);
+  s.hint = null; board.point(null); // the board changed, so an old hint may be wrong
   board.show(s.net);
   if (s.session) {
     // Playing with others: tell them what changed. Shared boards are not saved.
     const patch = !s.remote && s.session.patch && diff(s.mirror, s.net);
     if (patch) s.session.patch(patch);
     s.mirror = structuredClone(s.net);
-  } else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution }; save(); }
+  } else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution, helped: s.helped }; save(); }
   s.live = step(s.net, s.traffic, s.live?.state ?? freshState(), s.flags);
   board.update(s.live, s.issues);
   meters(); drawTab(); quick(); check();
@@ -223,7 +226,7 @@ function check() {
       if (!s.shownSolution && !s.session) {
         const had = store.badges[l.id] ?? {};
         store.done[l.id] = true;
-        store.badges[l.id] = { lean: had.lean || s.earned.lean, tough: had.tough || s.earned.tough };
+        store.badges[l.id] = { lean: had.lean || s.earned.lean, tough: had.tough || s.earned.tough, solo: had.solo || !s.helped };
         save();
       }
     }
@@ -265,6 +268,27 @@ function drawTab() {
   $('#tab').innerHTML = { level: levelTab, devices: devicesTab, inspect: inspectTab, traffic: trafficTab, trace: traceTab }[s.tab]();
   if (s.tab === 'inspect') liveStats();
 }
+// ---------- Hints ----------
+/** Show the next depth of help for the board as it is now. */
+function giveHint() {
+  if (!s.level || s.session?.battle || s.custom) return;
+  if (!s.checked) s.checked = examine(s.level, s.net);
+  if (!s.hint) { const found = diagnose(s.level, s.net, s.checked); s.hint = found ? { ...found, depth: 1 } : { depth: 0 }; }
+  else if (s.hint.depth && s.hint.depth < 3) { s.hint.depth += 1; if (s.hint.depth === 3) { s.hint.step = nextStep(s.level, s.net, s.hint); s.helped = true; } }
+  board.point(s.hint.step?.focus ?? s.hint.focus ?? null);
+  s.tab = 'level'; s.trace = null; board.follow(null);
+  if (phone.matches && s.sheet === 'closed') sheet('half');
+  drawTab(); quick();
+  $('.hint')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+function hintCard() {
+  const h = s.hint;
+  if (!h) return '';
+  if (!h.depth) return `<div class="hint" role="status"><p><b>All goals are met.</b> For the Lean badge, spend less. For Tough, give every device a spare.</p></div>`;
+  const step = h.step ? `<p><b>Do this:</b> ${h.step.text}</p>` : h.depth === 3 ? '<p>Your board already has everything ours does. Compare the numbers on the goals that are left.</p>' : '';
+  return `<div class="hint" role="status"><div class="steps" aria-label="Hint ${h.depth} of 3">${[1, 2, 3].map((n) => `<i class="${n <= h.depth ? 'on' : ''}"></i>`).join('')}</div><p>${h.look}</p>${h.depth > 1 ? `<p>${h.think}</p>` : ''}${step}
+    <div class="actions">${h.depth < 3 ? `<button class="link" data-do="hint">${h.depth === 1 ? 'Give me an idea' : 'Tell me the next step'}</button>` : h.step ? '<button class="link" data-do="dostep">Do it for me</button>' : ''}<button class="link quiet2" data-do="nohint">Hide</button></div></div>`;
+}
 function levelTab() {
   if (s.custom) return s.custom.html();
   const l = s.level, i = LEVELS.indexOf(l);
@@ -275,14 +299,15 @@ function levelTab() {
   const chapter = CHAPTERS.find((c) => c.levels.includes(l.id)), best = levelState(l.id), pop = s.fresh ? 'pop' : '';
   s.fresh = false;
   const badge = (name, line2, now, ever) => `<li class="${now ? 'on' : ever ? 'had' : ''}"><i></i><b>${name}</b><span>${line2}</span></li>`;
-  const solved = s.won ? `<div class="tip ${pop}"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3>${s.shownSolution || !s.earned ? '' : `<ul class="badges">${badge('Working', 'All goals met', true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`}<p>${l.why}</p><div class="actions">${LEVELS[i + 1] && !s.session ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}${s.shownSolution || s.session ? '' : '<button class="link" data-do="challenge">Challenge a friend</button>'}<button class="link" data-do="leave">${s.session ? 'Back to the room' : 'Level map'}</button></div></div>` : '';
+  const solved = s.won ? `<div class="tip ${pop}"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3>${s.shownSolution || !s.earned ? '' : `<ul class="badges">${badge('Working', 'All goals met', true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`}${s.shownSolution || s.session ? '' : s.helped ? '' : '<p class="solo">Solved on your own, without being told a step.</p>'}<p>${l.why}</p><div class="actions">${LEVELS[i + 1] && !s.session ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}${s.shownSolution || s.session ? '' : '<button class="link" data-do="challenge">Challenge a friend</button>'}<button class="link" data-do="leave">${s.session ? 'Back to the room' : 'Level map'}</button></div></div>` : '';
   // Somebody sent a link: show their result as the one to beat.
   const cost = s.checked?.last.cost ?? 0, size = s.net.nodes.length - 1, rival = s.rival;
   const beat = rival && s.won && !s.shownSolution ? (cost < rival.cost - 50 ? `You beat ${rival.name} by ${rupees(rival.cost - cost)} a week.` : cost <= rival.cost + 50 ? (size < rival.devices ? `Same cost as ${rival.name}, with fewer devices. You win.` : `Level with ${rival.name}. Find a cheaper way to win.`) : `It works, but ${rival.name} did it for ${rupees(cost - rival.cost)} less.`) : null;
   const dare = rival ? `<p class="dare">${beat ?? `${rival.name} solved this for <b>${rupees(rival.cost)}</b> a week with <b>${rival.devices}</b> devices. Beat that.`}</p>` : '';
   return `${solved}${dare}<p class="soft">${chapter.name}, level ${i + 1} of ${LEVELS.length}</p><h2>${l.name}</h2><p>${l.text}</p>
     ${list}
-    <div class="helpers"><button class="link" data-do="reset">Start over</button>${s.won ? '' : '<button class="link" data-do="solution">Show a solution</button>'}</div>`;
+    ${hintCard()}
+    <div class="helpers">${s.won || s.hint ? '' : '<button class="link" data-do="hint">Hint</button>'}<button class="link" data-do="reset">Start over</button>${s.won ? '' : '<button class="link" data-do="solution">Show a solution</button>'}</div>`;
 }
 function devicesTab() {
   const allowed = s.level ? s.level.devices : Object.keys(DEVICES).filter((t) => t !== 'client');
@@ -364,9 +389,12 @@ function autoHop() {
 function playButton() { const b = $('#b-play'), name = s.playing ? 'Pause' : 'Run'; b.innerHTML = line(UI[s.playing ? 'pause' : 'play']); b.setAttribute('aria-label', name); b.title = name; b.classList.toggle('paused', !s.playing); if (s.playing) board.follow(null); }
 
 // ---------- Input ----------
-const load = (net, tidy = true) => { remember(); s.net = structuredClone(net); if (tidy) arrange(s.net, board.aspect()); s.selected = null; board.select(null); s.live = null; changed(); board.fit(); quick(); };
+const load = (net, tidy = true) => { remember(); s.net = structuredClone(net); if (tidy) arrange(s.net, board.size()); s.selected = null; board.select(null); s.live = null; changed(); board.fit(); quick(); };
 const ACTIONS = {
   finish: () => s.session.finish(),
+  hint: giveHint,
+  nohint: () => { s.hint = null; board.point(null); drawTab(); },
+  dostep: () => { const step = s.hint.step; edit(() => { s.net = applyStep(s.net, step); }); board.fit(); },
   challenge: () => s.onChallenge?.({ id: s.id, cost: s.checked.last.cost, devices: s.net.nodes.length - 1 }),
   link: () => linkMode(true), linkdone: () => linkMode(false),
   remove, hop, leave: () => leave(),
@@ -380,7 +408,7 @@ const ACTIONS = {
     });
     toast('Duplicated, with the same cables.');
   },
-  reset: () => { s.shownSolution = false; s.cheered = false; s.won = false; s.earned = null; load(s.level.start); },
+  reset: () => { s.shownSolution = false; s.helped = false; s.cheered = false; s.won = false; s.earned = null; load(s.level.start); },
   solution: () => { s.shownSolution = true; s.cheered = false; load(s.level.solution); },
   nextlevel: () => openBuild(LEVELS[LEVELS.indexOf(s.level) + 1].id, leave),
   auto: () => { s.trace.auto = !s.trace.auto; drawTab(); autoHop(); },
@@ -444,7 +472,7 @@ root.addEventListener('input', ({ target }) => {
   s.traffic = { ...s.traffic, [k]: Math.round((target.value / 100) ** 2 * LIMITS[k]) };
   target.previousElementSibling.textContent = s.traffic[k].toLocaleString('en-IN');
   if (s.session) s.session.setting?.({ traffic: s.traffic, flags: s.flags });
-  else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution }; save(); }
+  else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution, helped: s.helped }; save(); }
 });
 // Drag a device out of the palette. A plain tap still adds it to the middle.
 let dragged = false;
@@ -475,8 +503,9 @@ addEventListener('keydown', (e) => {
 });
 $('#b-undo').onclick = () => travel(s.past, s.future);
 $('#b-redo').onclick = () => travel(s.future, s.past);
-$('#b-tidy').onclick = () => { edit(() => arrange(s.net, board.aspect())); board.fit(); };
+$('#b-tidy').onclick = () => { edit(() => arrange(s.net, board.size())); board.fit(); };
 $('#b-fit').onclick = () => board.fit();
+$('#b-hint').onclick = () => { if (s.hint?.depth !== 3) giveHint(); else ACTIONS.nohint(); };
 $('#b-play').onclick = () => { s.playing = !s.playing; s.trace = null; playButton(); quick(); if (s.tab === 'trace') drawTab(); };
 
 let leave = () => {};
@@ -487,8 +516,12 @@ let leave = () => {};
  */
 export function openBuild(id, onLeave, { net, traffic, flags, session = null, custom = null, rival = null, onChallenge } = {}) {
   closeBuild();
+  board?.point(null);
   leave = onLeave;
-  const level = LEVELS.find((l) => l.id === id), saved = session || custom ? null : store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
+  const level = LEVELS.find((l) => l.id === id), kept = session || custom ? null : store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
+  // A saved board that was never changed is laid out afresh, so it gets the current layout.
+  const bare = (x) => JSON.stringify([x.nodes.map((n) => [n.id, n.cfg, n.off]), x.wires]);
+  const saved = kept && !(level && bare(kept.net) === bare(level.start)) ? kept : null;
   root.hidden = false;
   document.body.classList.add('building');
   board ??= createBoard($('#board'), {
@@ -497,15 +530,16 @@ export function openBuild(id, onLeave, { net, traffic, flags, session = null, cu
   s = {
     id, level, net: structuredClone(net ?? saved?.net ?? base.start), traffic: { ...(level ? level.traffic : traffic ?? saved?.traffic ?? base.traffic) }, flags: { ...(level ? level.flags : flags ?? saved?.flags) },
     session, custom, rival, onChallenge, remote: true, mirror: null,
-    past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, shownSolution: !!saved?.shown, sheet: 'half', par: null, earned: null, fresh: false,
+    past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, shownSolution: !!saved?.shown, helped: !!saved?.helped, hint: null, sheet: 'half', par: null, earned: null, fresh: false,
   };
   board.select(null); board.link(null); board.clear(); board.show(s.net); board.freeze(!!custom); board.guests([]);
   root.classList.toggle('viewing', !!custom);
   $('#vs').hidden = !session && !custom;
+  $('#b-hint').hidden = !level || !!custom || !!session?.battle;
   changed(); playButton();
   sheet('half', false);
   // A shared board keeps its host's layout. Any other new one is fitted to this screen.
-  if (!saved && !net) arrange(s.net, board.aspect());
+  if (!saved && !net) arrange(s.net, board.size());
   s.mirror = structuredClone(s.net); s.remote = false;
   board.start(); board.fit(true); pulse();
   $('.scroll2').scrollTop = 0;

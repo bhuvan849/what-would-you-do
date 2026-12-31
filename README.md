@@ -30,6 +30,7 @@ Opening `index.html` directly will not work, because browsers block modules on `
 - `devices.js`: 26 devices, their capacity, cost, settings, and what each can be cabled to.
 - `network.js`: simulates any layout. `visit` walks a request through the cables, and is used both to spread load over all paths and to trace one request.
 - `levels.js`: 24 levels in six chapters, and their solutions. The tests play every solution.
+- `hints.js`: three-step hints that read the player's own board. The tests follow them from the start to a solved level.
 - `board.js`: the canvas (drag, cable, pan, zoom). `build.js`: tabs, the phone sheet, undo, goals, badges, sharing.
 
 ## Playing together

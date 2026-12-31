@@ -17,14 +17,14 @@ export function createBoard(canvas, on) {
   const shown = new Map();        // smoothed position and fill per device
   let dots = [], colours = {}, drag = null, dropType = null, dropAt = null, follow = null;
   const fingers = new Map();
-  let frozen = false, visitors = [], marked = new Set(), hoverAt = 0;
+  let pointed = null, frozen = false, visitors = [], marked = new Set(), hoverAt = 0;
   let top = 56, bottom = 0; // parts of the canvas covered by the toolbar and the sheet
 
   const probe = document.createElement('i');
   probe.hidden = true;
   canvas.after(probe);
   function readColours() {
-    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'fill', 'on', 'edge', 'compute', 'data', 'models', 'ai']) {
+    for (const name of ['bg', 'ink', 'soft', 'line', 'accent', 'warn', 'bad', 'fill', 'on', 'edge', 'compute', 'data', 'models', 'ai', 'hint']) {
       probe.style.color = `var(--${name})`;
       colours[name] = getComputedStyle(probe).color.match(/[\d.]+/g).slice(0, 3).map(Number);
     }
@@ -188,6 +188,10 @@ export function createBoard(canvas, on) {
     const status = dead ? 'off' : waiting ? `${waiting.toLocaleString('en-IN')} waiting` : u > 0.7 ? `${Math.round(u * 100)}%` : '';
     if (status && view.k > 0.5) write(status, s.y + half + px * 2.15, 600, dead ? colours.soft : loadColour(waiting ? 0 : u), px);
     ctx.globalAlpha = 1;
+    if (pointed === n.id) {
+      const beat = still.matches ? 0.5 : (Math.sin(performance.now() / 260) + 1) / 2, d2 = 3 + beat * 2;
+      ctx.beginPath(); ctx.roundRect(s.x - half - d2, s.y - half - d2, SIZE + d2 * 2, SIZE + d2 * 2, 15 + d2); ctx.strokeStyle = css(colours.hint, 1 - beat * 0.55); ctx.lineWidth = 3; ctx.stroke();
+    }
     if (marked.has(n.id)) {
       ctx.beginPath(); ctx.roundRect(s.x - half - 5, s.y - half - 5, SIZE + 10, SIZE + 10, 19); ctx.strokeStyle = css(colours.bad); ctx.lineWidth = 3; ctx.stroke();
       ctx.beginPath(); ctx.moveTo(s.x - 15, s.y - 15); ctx.lineTo(s.x + 15, s.y + 15); ctx.moveTo(s.x + 15, s.y - 15); ctx.lineTo(s.x - 15, s.y + 15); ctx.stroke();
@@ -285,6 +289,8 @@ export function createBoard(canvas, on) {
     select(id) { selected = id; }, link(id) { linking = id; },
     /** A frozen board can be looked at and tapped, not changed. */
     freeze(yes) { frozen = yes; marked = new Set(); },
+    /** Draw attention to one device, for hints. */
+    point(id) { pointed = id; },
     mark(ids) { marked = new Set(ids); },
     /** Other players: { id, name, tone, x, y, sel }. Keeps their glide going. */
     guests(list) { visitors = list.map((v) => { const old = visitors.find((o) => o.id === v.id); return { ...v, px: old?.px, py: old?.py }; }); },
@@ -298,7 +304,7 @@ export function createBoard(canvas, on) {
     clear() { dots = []; },
     follow(event) { follow = event && { ...event, t: 0 }; },
     ghost(type, x, y) { dropType = type; const b = canvas.getBoundingClientRect(); dropAt = type ? [x - b.left, y - b.top] : null; return type && x > b.left && x < b.right && y > b.top && y < b.bottom; },
-    aspect() { const b = canvas.getBoundingClientRect(); return b.height ? b.width / Math.max(120, b.height - top - bottom) : 1.7; },
+    size() { const b = canvas.getBoundingClientRect(); return b.height ? { width: b.width, height: Math.max(120, b.height - top - bottom) } : {}; },
     centre() { return toWorld(width / 2, top + (height - top - bottom) / 2); },
     /** Tell the board how much of it the bottom sheet covers. */
     inset(px) { bottom = px; },
