@@ -5,7 +5,36 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
 <link rel="preload" href="fonts/anek-latin.woff2" as="font" type="font/woff2" crossorigin>
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0f1015" media="(prefers-color-scheme: dark)">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=6d2b3224">
+<script type="importmap">{
+ "imports": {
+  "./src/build/board.js": "./src/build/board.js?v=ade4b7b8",
+  "./src/build/build.js": "./src/build/build.js?v=a357af1d",
+  "./src/build/devices.js": "./src/build/devices.js?v=29381068",
+  "./src/build/goals.js": "./src/build/goals.js?v=9a1fd51d",
+  "./src/build/hints.js": "./src/build/hints.js?v=e629c32e",
+  "./src/build/levels.js": "./src/build/levels.js?v=5b843f2b",
+  "./src/build/match.js": "./src/build/match.js?v=66a69092",
+  "./src/build/net.js": "./src/build/net.js?v=2fc75a6b",
+  "./src/build/network.js": "./src/build/network.js?v=1410200a",
+  "./src/chart.js": "./src/chart.js?v=33ce049b",
+  "./src/concepts.js": "./src/concepts.js?v=37d2beb6",
+  "./src/diagram.js": "./src/diagram.js?v=215ad6d1",
+  "./src/engine.js": "./src/engine.js?v=964858ad",
+  "./src/explain.js": "./src/explain.js?v=fddb53e3",
+  "./src/friends.js": "./src/friends.js?v=b27f4cbc",
+  "./src/game.js": "./src/game.js?v=3d04f85b",
+  "./src/parts.js": "./src/parts.js?v=d8157c5f",
+  "./src/story.js": "./src/story.js?v=6352a231",
+  "./src/tutorial.js": "./src/tutorial.js?v=3c8e4606",
+  "./src/ui.js": "./src/ui.js?v=d5577c0f",
+  "./src/worlds/food.js": "./src/worlds/food.js?v=5efa04ad",
+  "./src/worlds/payments.js": "./src/worlds/payments.js?v=b6fb2526",
+  "./src/worlds/shared.js": "./src/worlds/shared.js?v=d4b1080e",
+  "./src/worlds/support.js": "./src/worlds/support.js?v=a27e41ec",
+  "./src/worlds/video.js": "./src/worlds/video.js?v=b9de0a9c"
+ }
+}</script>
 </head><body>
 <header><h1>What Would You Do?</h1><nav><button id="help" class="text">Guide</button><button id="quit" class="text" hidden>Quit</button></nav></header>
 <main><section id="stage"><div id="stats"></div><canvas id="diagram" role="img" aria-label="Architecture diagram"></canvas><p id="caption"></p></section>
@@ -16,5 +45,5 @@
 <footer id="bar"></footer>
 <dialog id="guide" aria-label="Guide"></dialog>
 <dialog id="idea" aria-labelledby="ideaname"></dialog>
-<script type="module" src="src/ui.js"></script>
+<script type="module" src="src/ui.js?v=d5577c0f"></script>
 </body></html>

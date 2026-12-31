@@ -1,1 +1,1 @@
-{"name":"what-would-you-do","version":"2.0.0","type":"module","scripts":{"test":"node --test","start":"npx --yes serve ."}}
+{"name":"what-would-you-do","version":"2.0.0","type":"module","scripts":{"stamp":"node tools/stamp.js","test":"node --test","start":"npx --yes serve ."}}

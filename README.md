@@ -12,6 +12,9 @@ Plain JavaScript modules, no framework, no build step, no backend.
 
 Opening `index.html` directly will not work, because browsers block modules on `file://`.
 
+After changing a file, run `npm run stamp` before you commit. It updates the version of each file in
+`index.html`, so returning players never get a mix of old and new files. The tests fail if you forget.
+
 ## Read the code in this order
 
 1. `src/parts.js`: every decision a player can make, with its cost and trade-off.
