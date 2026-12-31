@@ -307,7 +307,7 @@ export function createBoard(canvas, on) {
     size() { const b = canvas.getBoundingClientRect(); return b.height ? { width: b.width, height: Math.max(120, b.height - top - bottom) } : {}; },
     centre() { return toWorld(width / 2, top + (height - top - bottom) / 2); },
     /** Tell the board how much of it the bottom sheet covers. */
-    inset(px) { bottom = px; },
+    inset(px, above = top) { bottom = px; top = above; },
     /** Slide the view just enough to bring a device out from under the controls. */
     reveal(id) {
       const n = node(id);
@@ -317,6 +317,6 @@ export function createBoard(canvas, on) {
       goal.y += y > low ? low - y : y < top + 34 ? top + 34 - y : 0;
     },
     start() { readColours(); resize(); if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } },
-    stop() { running = false; width = 0; },
+    stop() { running = false; width = 0; if (!canvas.isConnected) { watchSize.disconnect(); watchTheme.disconnect(); } },
   };
 }

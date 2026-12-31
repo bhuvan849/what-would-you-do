@@ -8,6 +8,8 @@ import { diff, merge } from './match.js';
 import { applyStep, diagnose, nextStep } from './hints.js';
 import { CHAPTERS, LEVELS, TEMPLATES, arrange } from './levels.js';
 import { createBoard } from './board.js';
+import { conceptOf, ideasFor } from '../concepts.js';
+import { explain, isRead } from '../explain.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -295,10 +297,21 @@ function hintCard() {
   const h = s.hint;
   if (!h) return '';
   if (!h.depth) return `<div class="hint" role="status"><p><b>All goals are met.</b> ${s.earned?.weak.length ? `For Tough, start with the ${DEVICES[s.earned.weak[0].type].name.toLowerCase()}: if it dies, everything stops.` : s.earned && !s.earned.lean ? `For Lean, get down to ${rupees(s.par)} a week.` : 'Nothing left to fix here.'}</p></div>`;
-  const step = h.step ? `<p><b>Do this:</b> ${h.step.text}</p>` : h.depth === 3 ? '<p>Your board already has everything ours does. Compare the numbers on the goals that are left.</p>' : '';
+  const fresh = h.step?.patch.put?.find((n) => !node(n.id) && conceptOf(n.type));
+  const step = h.step ? `<p><b>Do this:</b> ${h.step.text}</p>${fresh ? `<button class="link learn" data-concept="${fresh.type}">What is ${/^[AEIOU]/.test(DEVICES[fresh.type].name) ? 'an' : 'a'} ${/^(CDN|LLM)/.test(DEVICES[fresh.type].name) ? DEVICES[fresh.type].name : DEVICES[fresh.type].name.toLowerCase()}?</button>` : ''}` : h.depth === 3 ? '<p>Your board already has everything ours does. Compare the numbers on the goals that are left.</p>' : '';
   return `<div class="hint" role="status"><div class="steps" aria-label="Hint ${h.depth} of 3">${[1, 2, 3].map((n) => `<i class="${n <= h.depth ? 'on' : ''}"></i>`).join('')}</div><p>${h.look}</p>${h.depth > 1 ? `<p>${h.think}</p>` : ''}${step}
     <div class="actions">${h.depth < 3 ? `<button class="link" data-do="hint">${h.depth === 1 ? 'Give me an idea' : 'Tell me the next step'}</button>` : h.step ? '<button class="link" data-do="dostep">Do it for me</button>' : ''}<button class="link quiet2" data-do="nohint">Hide</button></div></div>`;
 }
+/** New ideas in this level. Closed at first, because the names give part of the answer away. */
+function ideaRow(l) {
+  const ideas = ideasFor(l.id);
+  if (!ideas.length || s.view) return '';
+  const left = ideas.filter((id) => !isRead(id)).length;
+  if (!s.ideas) return `<button class="link learn" data-do="ideas">${left ? `New to this? Learn ${ideas.length === 1 ? 'the idea' : `the ${ideas.length} ideas`} behind it first` : 'Read the ideas behind it again'}</button>`;
+  return `<div class="chips ideas" aria-label="Ideas in this level">${ideas.map((id) => `<button data-concept="${id}" class="${isRead(id) ? 'read' : ''}">${conceptOf(id).name}</button>`).join('')}</div>`;
+}
+/** Open a tutorial over the board. The board waits underneath. */
+const teach = (id, list) => explain(id, { list: list ?? [id], closed: () => { if (s && !s.custom) drawTab(); } });
 function levelTab() {
   if (s.custom) return s.custom.html();
   const l = s.level, i = LEVELS.indexOf(l);
@@ -333,7 +346,7 @@ function levelTab() {
   const beat = rival && s.won && !s.shownSolution ? (cost < rival.cost - 50 ? `You beat ${rival.name} by ${rupees(rival.cost - cost)} a week.` : cost <= rival.cost + 50 ? (size < rival.devices ? `Same cost as ${rival.name}, with fewer devices. You win.` : `Level with ${rival.name}. Find a cheaper way to win.`) : `It works, but ${rival.name} did it for ${rupees(cost - rival.cost)} less.`) : null;
   const dare = rival ? `<p class="dare">${beat ?? `${rival.name} solved this for <b>${rupees(rival.cost)}</b> a week with <b>${rival.devices}</b> devices. Beat that.`}</p>` : '';
   return `${solved}${dare}<p class="soft">${chapter.name}, level ${i + 1} of ${LEVELS.length}</p><h2>${l.name}</h2><p>${l.text}</p>
-    ${list}
+    ${ideaRow(l)}${list}
     ${hintCard()}
     <div class="helpers">${s.won || s.hint || s.view ? '' : '<button class="link" data-do="hint">Hint</button>'}<button class="link" data-do="reset">Start over</button>${s.won || s.view ? '' : '<button class="link" data-do="solution">Show a solution</button>'}${store.solved[l.id] && !s.won && !s.view && !s.toughNow && !s.session ? '<button class="link" data-do="last">Open my solved design</button>' : ''}</div>`;
 }
@@ -342,8 +355,9 @@ function devicesTab() {
   const from = typeof s.selected === 'string' && node(s.selected);
   const fits = (t) => from && canLink(from.type, t);
   const price = (t) => { const c = DEVICES[t].cost, first = Array.isArray(c) ? c[0] : c; return t === 'llm' ? 'per token' : first ? `₹${Math.round(first / 1000)}k` : 'free'; };
-  return `<p class="soft">${from ? `Connects to <b>${DEVICES[from.type].name.toLowerCase()}</b>: the highlighted devices get a cable as you add them.` : phone.matches ? 'Tap to add. Select a device on the board first, and new ones connect to it.' : 'Click to add, or drag onto the board. Select a device first, and new ones connect to it.'}</p>
-    ${GROUPS.map((g) => { const list = allowed.filter((t) => DEVICES[t].group === g); return list.length ? `<h3>${g}</h3><div class="palette">${list.map((t) => `<button data-add="${t}" title="${escape(DEVICES[t].info)}" class="g-${DEVICES[t].group.toLowerCase()} ${from ? (fits(t) ? 'fits' : 'dim') : ''}">${icon(t)}<span>${DEVICES[t].name}</span><small>${price(t)}</small></button>`).join('')}</div>` : ''; }).join('')}
+  const look = !!s.explaining;
+  return `<div class="field switch"><p class="soft">${look ? 'Tap a device to read what it does.' : 'Not sure what these are?'}</p><button class="link" data-do="explaining" aria-pressed="${look}">${look ? 'Back to adding' : 'Explain them'}</button></div>${look ? '' : `<p class="soft">${from ? `Connects to <b>${DEVICES[from.type].name.toLowerCase()}</b>: the highlighted devices get a cable as you add them.` : phone.matches ? 'Tap to add. Select a device on the board first, and new ones connect to it.' : 'Click to add, or drag onto the board. Select a device first, and new ones connect to it.'}</p>`}
+    ${GROUPS.map((g) => { const list = allowed.filter((t) => DEVICES[t].group === g); return list.length ? `<h3>${g}</h3><div class="palette">${list.map((t) => `<button ${look ? `data-concept="${t}"` : `data-add="${t}"`} title="${escape(DEVICES[t].info)}" class="g-${DEVICES[t].group.toLowerCase()} ${from && !look ? (fits(t) ? 'fits' : 'dim') : ''}">${icon(t)}<span>${DEVICES[t].name}</span><small>${look ? (isRead(t) ? 'Read' : 'Explain') : price(t)}</small></button>`).join('')}</div>` : ''; }).join('')}
     <h3>On the board</h3><div class="placed">${s.net.nodes.map((n) => `<button data-pick="${n.id}">${icon(n.type)}<span>${DEVICES[n.type].name}${/\d/.test(n.id) && s.net.nodes.filter((x) => x.type === n.type).length > 1 ? ` (${n.id})` : ''}</span></button>`).join('')}</div>`;
 }
 function inspectTab() {
@@ -362,7 +376,7 @@ function inspectTab() {
     ? `<div class="field"><div class="head"><b>${c.name}</b><div class="count"><button data-cfg="${c.id}" data-v="${n.cfg[c.id] - 1}" ${n.cfg[c.id] <= c.count[0] ? 'disabled' : ''} aria-label="Fewer">−</button><output>${n.cfg[c.id]}</output><button data-cfg="${c.id}" data-v="${n.cfg[c.id] + 1}" ${n.cfg[c.id] >= c.count[1] ? 'disabled' : ''} aria-label="More">+</button></div></div><p class="soft">${c.note}</p></div>`
     : `<div class="field"><b>${c.name}</b><div class="seg" style="--n:${c.options.length};--i:${n.cfg[c.id]}">${c.options.map((o, i) => `<button data-cfg="${c.id}" data-v="${i}" aria-pressed="${n.cfg[c.id] === i}" aria-checked="${n.cfg[c.id] === i}" role="radio">${o}</button>`).join('')}</div><p class="soft">${c.note}</p></div>`)).join('');
   const partners = s.net.nodes.filter((m) => m.id !== n.id && canLink(n.type, m.type));
-  return `<div class="title g-${n.type === 'client' ? 'compute' : d.group.toLowerCase()}">${icon(n.type)}<h2>${d.name}</h2></div><p>${d.info}</p>${issue.map((i) => `<p class="warnbox">${i.text}</p>`).join('')}
+  return `<div class="title g-${n.type === 'client' ? 'compute' : d.group.toLowerCase()}">${icon(n.type)}<h2>${d.name}</h2></div><p>${d.info}</p>${conceptOf(n.type) ? `<button class="link learn" data-concept="${n.type}">How it works</button>` : ''}${issue.map((i) => `<p class="warnbox">${i.text}</p>`).join('')}
     ${n.type === 'client' ? '' : `<dl class="rows" id="stat"></dl>`}${fields}
     ${partners.length ? `<div class="field"><b>Cables</b><div class="chips">${partners.map((m) => `<button data-wire="${m.id}" aria-pressed="${connected(n.id, m.id)}">${DEVICES[m.type].name}${partners.filter((x) => x.type === m.type).length > 1 ? ` ${m.id.replace(/\D+/, '') || 1}` : ''}</button>`).join('')}</div><p class="soft">Tap to connect or disconnect.</p></div>` : ''}
     `;
@@ -432,6 +446,8 @@ function show(kind, net) {
 }
 const ACTIONS = {
   finish: () => s.session.finish(),
+  ideas: () => { s.ideas = true; const list = ideasFor(s.id); teach(list.find((id) => !isRead(id)) ?? list[0], list); drawTab(); },
+  explaining: () => { s.explaining = !s.explaining; drawTab(); },
   hint: giveHint,
   nohint: () => { s.hint = null; board.point(null); drawTab(); },
   dostep: () => { const step = s.hint.step; edit(() => { s.net = applyStep(s.net, step); }); board.fit(); },
@@ -496,6 +512,7 @@ root.addEventListener('click', ({ target }) => {
   if (!b || b.disabled) return;
   const d = b.dataset;
   if (d.custom) { s.custom?.act(d.custom); return; }
+  if (d.concept) return teach(d.concept, s.level && ideasFor(s.id).includes(d.concept) && s.tab === 'level' ? ideasFor(s.id) : undefined);
   if (d.tab) {
     // Tapping the open tab again puts the sheet away.
     if (phone.matches) sheet(s.sheet === 'closed' ? 'half' : s.tab === d.tab ? 'closed' : s.sheet);

@@ -34,6 +34,11 @@ Opening `index.html` directly will not work, because browsers block modules on `
 - `goals.js`: a level's goals, the Tough check, and the comparison between two designs.
 - `board.js`: the canvas (drag, cable, pan, zoom). `build.js`: tabs, the phone sheet, undo, goals, badges, sharing.
 
+## Learning the ideas
+
+- `src/concepts.js`: a two-minute tutorial for every device and idea, as data. Each demo is two small networks under the same traffic.
+- `src/explain.js`: shows one, and runs the demo on the real simulator. The tests check that every demo proves its point.
+
 ## Playing together
 
 `src/friends.js` runs the screens. The parts worth reading are the pure ones:

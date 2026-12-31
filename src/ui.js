@@ -8,6 +8,8 @@ import { LEVELS, STARTS, WEEKS, WORLDS, buildEvents, companyValue, fairSeed, lev
 import { createDiagram } from './diagram.js';
 import { morphChart, setProgress, slowestOf, weekChart } from './chart.js';
 import { clock, diagnosis, incidentLog } from './story.js';
+import { CONCEPTS, CONCEPT_GROUPS, conceptForPart } from './concepts.js';
+import { explain, iconOf, isRead, readCount, toneOf } from './explain.js';
 import { boardOf, buildProgress, closeBuild, levelState, nextLevel, openBuild } from './build/build.js';
 import { CHAPTERS as BUILD_CHAPTERS, LEVELS as BUILD_LEVELS } from './build/levels.js';
 import { diff, readHash } from './build/match.js';
@@ -247,7 +249,12 @@ function lessons() {
   const card = (attrs, name, line, done, all) => `<button class="world" ${attrs}><b>${name}</b><span>${line}</span><em>${done === all ? 'Done' : `${done} of ${all}`}</em></button>`;
   const rows = CHAPTERS.map((c, i) => card(`data-chapter="${i}"`, c.name, c.line, c.lessons.filter((l) => game.done[l.id]).length, c.lessons.length));
   rows.splice(1, 0, card('data-practice', 'Practice game', 'Two real weeks with a coach beside you.', game.done.practice ? 1 : 0, 1));
-  panel.innerHTML = `${modes('lessons')}<div><h2>Learn by fixing things</h2><p class="lead">Traffic and the practice game are enough to start playing. The rest prepares you for Senior and Principal.</p></div><div class="worlds">${rows.join('')}</div>`;
+  panel.innerHTML = `${modes('lessons')}<div><h2>Learn by fixing things</h2><p class="lead">Traffic and the practice game are enough to start playing. The rest prepares you for Senior and Principal.</p></div><div class="worlds">${rows.join('')}</div>
+    <div class="stack" id="ideas"></div>`;
+  // The library: one short tutorial for each idea and device.
+  const library = () => { if ($('#ideas')) $('#ideas').innerHTML = `<h3>Every idea, one at a time</h3><p class="soft">About two minutes each: what it is, how it works and when to use it. Most have a live demo. ${readCount()} of ${CONCEPTS.length} read.</p>
+    ${CONCEPT_GROUPS.map((g) => `<h4>${g.name}</h4><div class="palette">${g.list.map((c) => `<button data-idea-id="${c.id}" class="${toneOf(c)} ${isRead(c.id) ? 'read' : ''}">${iconOf(c)}<span>${c.name}</span></button>`).join('')}</div>`).join('')}`; };
+  library();
   const openChapter = (i) => {
     const next = CHAPTERS[i].lessons.findIndex((l) => !game.done[l.id]);
     startLesson(i, Math.max(0, next));
@@ -256,6 +263,13 @@ function lessons() {
     const chapter = target.closest('[data-chapter]');
     if (chapter) openChapter(Number(chapter.dataset.chapter));
     if (target.closest('[data-practice]')) startPractice();
+    const idea = target.closest('[data-idea-id]')?.dataset.ideaId;
+    if (idea) {
+      explain(idea, {
+        level: (buildId) => go('build', { buildId }), closed: library,
+        lesson: (id) => { const c = CHAPTERS.findIndex((x) => x.lessons.some((l) => l.id === id)); startLesson(c, CHAPTERS[c].lessons.findIndex((l) => l.id === id)); },
+      });
+    }
   };
   const unfinished = CHAPTERS.findIndex((c) => c.lessons.some((l) => !game.done[l.id]));
   const practiceNext = !game.done.practice && unfinished !== 0;
@@ -392,7 +406,7 @@ function partRow(part, infra) {
     : `<div class="count"><button data-step="-1" aria-label="Fewer: ${part.name}">−</button><output></output><button data-step="1" aria-label="More: ${part.name}">+</button></div>`;
   const inline = !part.options || (small && part.options.join('').length < 12);
   return `<div class="part" data-part="${part.id}"><div class="head"><button class="name" aria-expanded="false">${part.name}<small></small></button>${inline ? control : ''}</div>${inline ? '' : control}
-    <div class="more"><div><p>${part.what}</p><p>${part.trade}</p></div></div></div>`;
+    <div class="more"><div><p>${part.what}</p><p>${part.trade}</p>${conceptForPart(part.id) ? `<button class="link" data-learn="${conceptForPart(part.id).id}">Learn how it works</button>` : ''}</div></div></div>`;
 }
 
 /** Bring every control in line with `infra`. `allowed(id, n)` says what can be picked. */
@@ -680,6 +694,7 @@ guide.innerHTML = `<div class="top"><h2>Guide</h2><button class="text" id="close
   <dt>Engineering days</dt><dd>Your team's time each week. Adding or upgrading most parts uses it. Shrinking and removing is free. Unused days do not carry over.</dd>
   <dt>Company value</dt><dd>Your score: cash, plus ₹10 for each user, reduced by missing trust.</dd></dl>
   ${['Traffic', 'Data', 'Reliability', 'AI'].map((g) => `<h3>${g}</h3><dl>${PARTS.filter((p) => p.group === g).map((p) => `<dt>${p.name}</dt><dd>${p.what} ${p.trade}</dd>`).join('')}</dl>`).join('')}`;
+document.addEventListener('click', ({ target }) => { const id = target.closest('[data-learn]')?.dataset.learn; if (id) explain(id, { list: [id] }); });
 $('#help').onclick = () => guide.showModal();
 $('#close').onclick = () => guide.close();
 guide.onclick = (e) => e.target === guide && guide.close();
