@@ -3,7 +3,7 @@
 
 import { DEVICES, GROUPS, canLink, capacityOf, costOf, newDevice } from './devices.js';
 import { KINDS, freshState, lint, settle, step, trace, weakPoints } from './network.js';
-import { examine, goalList, rupees, share, time } from './goals.js';
+import { compare, examine, goalList, rupees, share, time, toughLimit, toughness } from './goals.js';
 import { diff, merge } from './match.js';
 import { applyStep, diagnose, nextStep } from './hints.js';
 import { CHAPTERS, LEVELS, TEMPLATES, arrange } from './levels.js';
@@ -19,14 +19,15 @@ const FLAGS = {
 };
 const LIMITS = { static: 5000, read: 3000, write: 400, search: 400, live: 8000, ask: 150, act: 60, bot: 3000 };
 
-let store = { done: {}, badges: {}, boards: {} };
+// `boards` is work in progress. `solved` is the player's last working design for each level.
+let store = { done: {}, badges: {}, boards: {}, solved: {} };
 try { store = { ...store, ...JSON.parse(localStorage.getItem(KEY)) }; } catch { /* nothing saved */ }
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch { /* private mode */ } };
 export const buildProgress = () => LEVELS.filter((l) => store.done[l.id]).length;
 /** What the player has earned on a level, for the map. */
 export const levelState = (id) => ({ done: !!store.done[id], lean: !!store.badges[id]?.lean, tough: !!store.badges[id]?.tough });
 /** The player's own board for a level, if they started one. */
-export const boardOf = (id) => store.boards[id]?.net;
+export const boardOf = (id) => store.solved[id]?.net ?? (store.boards[id]?.shown ? undefined : store.boards[id]?.net);
 export const nextLevel = () => LEVELS.find((l) => !store.done[l.id]) ?? LEVELS[0];
 
 const root = $('#build');
@@ -104,6 +105,12 @@ function travel(from, to) {
   if (typeof s.selected === 'string' && !node(s.selected)) select(null);
   changed();
 }
+/** Save the player's own work. Our designs are never saved as theirs. */
+function keep() {
+  if (s.shownSolution) return;
+  store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, helped: s.helped };
+  save();
+}
 function changed() {
   s.issues = lint(s.net);
   s.trace = null; board.follow(null);
@@ -114,7 +121,7 @@ function changed() {
     const patch = !s.remote && s.session.patch && diff(s.mirror, s.net);
     if (patch) s.session.patch(patch);
     s.mirror = structuredClone(s.net);
-  } else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution, helped: s.helped }; save(); }
+  } else keep();
   s.live = step(s.net, s.traffic, s.live?.state ?? freshState(), s.flags);
   board.update(s.live, s.issues);
   meters(); drawTab(); quick(); check();
@@ -217,16 +224,19 @@ function check() {
     s.session?.progress?.({ met: goals.filter((g) => g[2]).length, total: goals.length, price: Math.round(s.checked.last.cost), devices: s.net.nodes.length - 1 });
     const won = goals.every((g) => g[2]) && !s.net.nodes.some((n) => n.off);
     if (won && !s.won && !s.cheered) { s.cheered = true; s.tab = 'level'; s.fresh = true; if (phone.matches && s.sheet !== 'half') sheet('half'); $('.scroll2').scrollTop = 0; }
-    s.won = won;
-    if (won) {
-      // Two extra badges: as cheap as our solution, and no single point of failure.
+    s.won = won; s.toughNow = false;
+    // Two extra badges: as cheap as our solution, and no single point of failure.
+    // Spares cost money, so Tough may go over budget once the level itself is solved.
+    if (won || (store.done[l.id] && !s.session && !s.shownSolution)) {
       s.par ??= settle(l.solution, l.traffic, l.flags, l.minutes, l.wave).last.cost;
-      const weak = l.goals.chaos ? s.checked.weak : weakPoints(s.net, l.traffic, l.flags);
-      s.earned = { lean: s.checked.last.cost <= s.par * 1.005, tough: !weak.length };
-      if (!s.shownSolution && !s.session) {
+      const tough = toughness(l, s.net, s.checked);
+      s.earned = { lean: won && s.checked.last.cost <= s.par * 1.005, tough: tough.earned, weak: tough.weak };
+      s.toughNow = !won && tough.earned;
+      if (!s.shownSolution && !s.session && (won || tough.earned)) {
         const had = store.badges[l.id] ?? {};
         store.done[l.id] = true;
-        store.badges[l.id] = { lean: had.lean || s.earned.lean, tough: had.tough || s.earned.tough, solo: had.solo || !s.helped };
+        store.badges[l.id] = { lean: had.lean || s.earned.lean, tough: had.tough || s.earned.tough, solo: had.solo || (won && !s.helped) };
+        store.solved[l.id] = { net: structuredClone(s.net), helped: s.helped };
         save();
       }
     }
@@ -284,7 +294,7 @@ function giveHint() {
 function hintCard() {
   const h = s.hint;
   if (!h) return '';
-  if (!h.depth) return `<div class="hint" role="status"><p><b>All goals are met.</b> For the Lean badge, spend less. For Tough, give every device a spare.</p></div>`;
+  if (!h.depth) return `<div class="hint" role="status"><p><b>All goals are met.</b> ${s.earned?.weak.length ? `For Tough, start with the ${DEVICES[s.earned.weak[0].type].name.toLowerCase()}: if it dies, everything stops.` : s.earned && !s.earned.lean ? `For Lean, get down to ${rupees(s.par)} a week.` : 'Nothing left to fix here.'}</p></div>`;
   const step = h.step ? `<p><b>Do this:</b> ${h.step.text}</p>` : h.depth === 3 ? '<p>Your board already has everything ours does. Compare the numbers on the goals that are left.</p>' : '';
   return `<div class="hint" role="status"><div class="steps" aria-label="Hint ${h.depth} of 3">${[1, 2, 3].map((n) => `<i class="${n <= h.depth ? 'on' : ''}"></i>`).join('')}</div><p>${h.look}</p>${h.depth > 1 ? `<p>${h.think}</p>` : ''}${step}
     <div class="actions">${h.depth < 3 ? `<button class="link" data-do="hint">${h.depth === 1 ? 'Give me an idea' : 'Tell me the next step'}</button>` : h.step ? '<button class="link" data-do="dostep">Do it for me</button>' : ''}<button class="link quiet2" data-do="nohint">Hide</button></div></div>`;
@@ -299,7 +309,25 @@ function levelTab() {
   const chapter = CHAPTERS.find((c) => c.levels.includes(l.id)), best = levelState(l.id), pop = s.fresh ? 'pop' : '';
   s.fresh = false;
   const badge = (name, line2, now, ever) => `<li class="${now ? 'on' : ever ? 'had' : ''}"><i></i><b>${name}</b><span>${line2}</span></li>`;
-  const solved = s.won ? `<div class="tip ${pop}"><h3>${s.shownSolution ? 'One way to solve it' : 'Solved'}</h3>${s.shownSolution || !s.earned ? '' : `<ul class="badges">${badge('Working', 'All goals met', true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`}${s.shownSolution || s.session ? '' : s.helped ? '' : '<p class="solo">Solved on your own, without being told a step.</p>'}<p>${l.why}</p><div class="actions">${LEVELS[i + 1] && !s.session ? '<button class="main" data-do="nextlevel">Next level</button>' : ''}${s.shownSolution || s.session ? '' : '<button class="link" data-do="challenge">Challenge a friend</button>'}<button class="link" data-do="leave">${s.session ? 'Back to the room' : 'Level map'}</button></div></div>` : '';
+  const next = LEVELS[i + 1] && !s.session ? '<button class="main" data-do="nextlevel">Next level</button>' : '';
+  const badges = () => `<ul class="badges">${badge('Working', 'All goals met', s.won, true)}${badge('Lean', `${rupees(s.par)} a week or less`, s.earned.lean, best.lean)}${badge('Tough', 'No single point of failure', s.earned.tough, best.tough)}</ul>`;
+  // For each tick still missing: what stands in the way, and a look at a design that has it.
+  const missing = () => {
+    if (s.session) return '';
+    const weak = [...new Set(s.earned.weak.map((n) => DEVICES[n.type].name.toLowerCase()))], limit = toughLimit(l);
+    const row = (name, why, view) => `<div class="missing"><p><b>${name}:</b> ${why[0].toLowerCase()}${why.slice(1)}</p><button class="link" data-do="${view}">Show the ${name} design</button></div>`;
+    return `${s.earned.lean || best.lean ? '' : row('Lean', `Yours costs ${rupees(s.checked.last.cost)} a week. It can be done for ${rupees(s.par)}.`, 'showlean')}${s.earned.tough || best.tough ? '' : row('Tough', `If the ${weak.slice(0, 2).join(' or the ')} dies, everything stops.${limit < Infinity && !l.goals.chaos ? ` Spares cost money, so this tick allows up to ${rupees(limit)} a week.` : ''}`, 'showtough')}`;
+  };
+  let solved = '';
+  if (s.view) {
+    const d = s.view.diff, title = { solution: 'One way to solve it', lean: 'The Lean design', tough: 'The Tough design' }[s.view.kind];
+    const line2 = s.view.kind === 'tough' ? `Any one device can die and the system keeps running. It costs ${rupees(s.view.cost)} a week.` : s.view.kind === 'lean' ? `The same goals for ${rupees(s.view.cost)} a week.` : l.why;
+    solved = `<div class="tip"><h3>${title}</h3><p>${line2}</p>${d.lines.length && s.view.kind !== 'solution' ? `<p><b>Different from yours</b></p><ul class="diff">${d.lines.map((x) => `<li>${x}</li>`).join('')}</ul>` : ''}<div class="actions"><button class="main" data-do="mine">Back to my design</button>${next.replace('class="main"', 'class="link"')}<button class="link" data-do="leave">Level map</button></div></div>`;
+  } else if (s.won && s.earned) {
+    solved = `<div class="tip ${pop}"><h3>Solved</h3>${badges()}${s.helped || s.session ? '' : '<p class="solo">Solved on your own, without being told a step.</p>'}<p>${l.why}</p>${missing()}<div class="actions">${next}${s.session ? '' : '<button class="link" data-do="challenge">Challenge a friend</button>'}<button class="link" data-do="leave">${s.session ? 'Back to the room' : 'Level map'}</button></div></div>`;
+  } else if (s.toughNow) {
+    solved = `<div class="tip"><h3>Tough earned</h3>${badges()}<p>Nothing here can stop everything by dying. It is over the level's budget, which is what spares cost.</p><div class="actions">${next}<button class="link" data-do="leave">Level map</button></div></div>`;
+  }
   // Somebody sent a link: show their result as the one to beat.
   const cost = s.checked?.last.cost ?? 0, size = s.net.nodes.length - 1, rival = s.rival;
   const beat = rival && s.won && !s.shownSolution ? (cost < rival.cost - 50 ? `You beat ${rival.name} by ${rupees(rival.cost - cost)} a week.` : cost <= rival.cost + 50 ? (size < rival.devices ? `Same cost as ${rival.name}, with fewer devices. You win.` : `Level with ${rival.name}. Find a cheaper way to win.`) : `It works, but ${rival.name} did it for ${rupees(cost - rival.cost)} less.`) : null;
@@ -307,7 +335,7 @@ function levelTab() {
   return `${solved}${dare}<p class="soft">${chapter.name}, level ${i + 1} of ${LEVELS.length}</p><h2>${l.name}</h2><p>${l.text}</p>
     ${list}
     ${hintCard()}
-    <div class="helpers">${s.won || s.hint ? '' : '<button class="link" data-do="hint">Hint</button>'}<button class="link" data-do="reset">Start over</button>${s.won ? '' : '<button class="link" data-do="solution">Show a solution</button>'}</div>`;
+    <div class="helpers">${s.won || s.hint || s.view ? '' : '<button class="link" data-do="hint">Hint</button>'}<button class="link" data-do="reset">Start over</button>${s.won || s.view ? '' : '<button class="link" data-do="solution">Show a solution</button>'}${store.solved[l.id] && !s.won && !s.view && !s.toughNow && !s.session ? '<button class="link" data-do="last">Open my solved design</button>' : ''}</div>`;
 }
 function devicesTab() {
   const allowed = s.level ? s.level.devices : Object.keys(DEVICES).filter((t) => t !== 'client');
@@ -390,6 +418,18 @@ function playButton() { const b = $('#b-play'), name = s.playing ? 'Pause' : 'Ru
 
 // ---------- Input ----------
 const load = (net, tidy = true) => { remember(); s.net = structuredClone(net); if (tidy) arrange(s.net, board.size()); s.selected = null; board.select(null); s.live = null; changed(); board.fit(); quick(); };
+/** Put one of our designs on the board. The player's own is set aside until they come back to it. */
+function show(kind, net) {
+  const mine = s.view?.mine ?? { net: structuredClone(s.net), helped: s.helped };
+  if (!s.session) { mine.helped = true; if (store.boards[s.id]) { store.boards[s.id].helped = true; save(); } }
+  s.view = { kind, mine, diff: compare(mine.net, net), cost: examine(s.level, net).last.cost };
+  s.shownSolution = true; s.cheered = true; s.tab = 'level';
+  load(net);
+  s.past = []; $('#b-undo').disabled = true;
+  if (kind !== 'solution') board.point(s.view.diff.ids);
+  if (phone.matches && s.sheet !== 'half') sheet('half');
+  $('.scroll2').scrollTop = 0;
+}
 const ACTIONS = {
   finish: () => s.session.finish(),
   hint: giveHint,
@@ -408,8 +448,12 @@ const ACTIONS = {
     });
     toast('Duplicated, with the same cables.');
   },
-  reset: () => { s.shownSolution = false; s.helped = false; s.cheered = false; s.won = false; s.earned = null; load(s.level.start); },
-  solution: () => { s.shownSolution = true; s.cheered = false; load(s.level.solution); },
+  reset: () => { const ours = !!s.view; s.view = null; s.shownSolution = false; s.helped = false; s.cheered = false; s.won = false; s.earned = null; load(s.level.start); if (ours) { s.past = []; $('#b-undo').disabled = true; } }, // undo must not lead back to our design
+  solution: () => show('solution', s.level.solution),
+  showlean: () => show('lean', s.level.solution),
+  showtough: () => show('tough', s.level.tough ?? s.level.solution),
+  mine: () => { const { net, helped } = s.view.mine; s.view = null; s.shownSolution = false; s.helped = helped; s.cheered = true; load(net, false); s.past = []; $('#b-undo').disabled = true; $('.scroll2').scrollTop = 0; },
+  last: () => { const { net, helped } = store.solved[s.id]; s.helped = helped; load(net, false); },
   nextlevel: () => openBuild(LEVELS[LEVELS.indexOf(s.level) + 1].id, leave),
   auto: () => { s.trace.auto = !s.trace.auto; drawTab(); autoHop(); },
   again: () => send(s.trace.kind),
@@ -472,7 +516,7 @@ root.addEventListener('input', ({ target }) => {
   s.traffic = { ...s.traffic, [k]: Math.round((target.value / 100) ** 2 * LIMITS[k]) };
   target.previousElementSibling.textContent = s.traffic[k].toLocaleString('en-IN');
   if (s.session) s.session.setting?.({ traffic: s.traffic, flags: s.flags });
-  else { store.boards[s.id] = { net: s.net, traffic: s.traffic, flags: s.flags, shown: s.shownSolution, helped: s.helped }; save(); }
+  else keep();
 });
 // Drag a device out of the palette. A plain tap still adds it to the middle.
 let dragged = false;
@@ -521,7 +565,13 @@ export function openBuild(id, onLeave, { net, traffic, flags, session = null, cu
   const level = LEVELS.find((l) => l.id === id), kept = session || custom ? null : store.boards[id], base = level ?? { start: TEMPLATES[1].net, traffic: TEMPLATES[1].traffic, flags: {} };
   // A saved board that was never changed is laid out afresh, so it gets the current layout.
   const bare = (x) => JSON.stringify([x.nodes.map((n) => [n.id, n.cfg, n.off]), x.wires]);
-  const saved = kept && !(level && bare(kept.net) === bare(level.start)) ? kept : null;
+  // A level you come back to starts from its problem, not from a finished answer.
+  // Your working design is kept, one tap away.
+  let saved = kept && !(level && (kept.shown || bare(kept.net) === bare(level.start))) ? kept : null;
+  if (saved && level) {
+    const same = store.solved[id] && bare(saved.net) === bare(store.solved[id].net);
+    if (same || goalList(level, examine(level, saved.net)).every((g) => g[2])) { store.solved[id] = { net: saved.net, helped: !!saved.helped }; saved = null; }
+  }
   root.hidden = false;
   document.body.classList.add('building');
   board ??= createBoard($('#board'), {
@@ -530,7 +580,7 @@ export function openBuild(id, onLeave, { net, traffic, flags, session = null, cu
   s = {
     id, level, net: structuredClone(net ?? saved?.net ?? base.start), traffic: { ...(level ? level.traffic : traffic ?? saved?.traffic ?? base.traffic) }, flags: { ...(level ? level.flags : flags ?? saved?.flags) },
     session, custom, rival, onChallenge, remote: true, mirror: null,
-    past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, shownSolution: !!saved?.shown, helped: !!saved?.helped, hint: null, sheet: 'half', par: null, earned: null, fresh: false,
+    past: [], future: [], selected: null, linking: null, tab: level ? 'level' : 'devices', playing: true, minute: 0, live: null, issues: [], trace: null, checked: null, won: false, view: null, toughNow: false, shownSolution: false, helped: !!saved?.helped, hint: null, sheet: 'half', par: null, earned: null, fresh: false,
   };
   board.select(null); board.link(null); board.clear(); board.show(s.net); board.freeze(!!custom); board.guests([]);
   root.classList.toggle('viewing', !!custom);

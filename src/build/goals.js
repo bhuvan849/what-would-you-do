@@ -13,6 +13,35 @@ export const examine = (level, net) => ({
   weak: level.goals.chaos ? weakPoints(net, level.traffic, level.flags) : [],
 });
 
+/** Spares cost money, so the Tough badge may go this far over a level's budget. */
+export const toughLimit = (level) => (level.goals.cost ? level.goals.cost * 1.25 : Infinity);
+
+/** Is this design tough? `weak` lists the devices that stop everything when they die. */
+export function toughness(level, net, seen) {
+  const weak = level.goals.chaos ? seen.weak : weakPoints(net, level.traffic, level.flags);
+  const works = goalList(level, seen).every((g) => g[2] || g[3] === 'cost') && !net.nodes.some((n) => n.off);
+  return { weak, earned: works && !weak.length && seen.last.cost <= toughLimit(level) };
+}
+
+/** What `theirs` has that `mine` does not, in words, plus the ids to point at. */
+export function compare(mine, theirs) {
+  const name = (t) => { const n = DEVICES[t].name; return /^(CDN|LLM)/.test(n) ? n : n.toLowerCase(); };
+  const of = (net, t) => net.nodes.filter((n) => n.type === t), units = (list) => list.reduce((sum, n) => sum + (n.cfg.copies ?? 1), 0);
+  const lines = [], ids = [];
+  for (const t of new Set([...theirs.nodes, ...mine.nodes].map((n) => n.type))) {
+    if (t === 'client') continue;
+    const a = of(mine, t), b = of(theirs, t), was = units(a), now = units(b);
+    if (now > was) { lines.push(was ? `${now} × ${name(t)} instead of ${was}` : `${now > 1 ? `${now} × ` : 'A '}${name(t)}${now > 1 ? '' : ', which you did not have'}`); ids.push(...(b.length > 1 ? b.slice(Math.min(a.length, b.length - 1)) : b).map((n) => n.id)); }
+    else if (now < was) lines.push(now ? `${now} × ${name(t)} instead of ${was}` : `No ${name(t)}`);
+    else for (const c of DEVICES[t].config ?? []) {
+      if (c.count) continue;
+      const set = (list) => list.map((n) => c.options[n.cfg[c.id]]).sort().join(' and ');
+      if (set(a) !== set(b)) { lines.push(`${DEVICES[t].name}: ${c.name.toLowerCase()} ${set(b)} instead of ${set(a)}`); ids.push(...b.map((n) => n.id)); }
+    }
+  }
+  return { lines, ids };
+}
+
 /** The goals as [text, current value, met, key]. */
 export function goalList(level, r) {
   const g = level.goals;

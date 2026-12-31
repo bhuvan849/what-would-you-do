@@ -17,7 +17,7 @@ export function createBoard(canvas, on) {
   const shown = new Map();        // smoothed position and fill per device
   let dots = [], colours = {}, drag = null, dropType = null, dropAt = null, follow = null;
   const fingers = new Map();
-  let pointed = null, frozen = false, visitors = [], marked = new Set(), hoverAt = 0;
+  let pointed = new Set(), frozen = false, visitors = [], marked = new Set(), hoverAt = 0;
   let top = 56, bottom = 0; // parts of the canvas covered by the toolbar and the sheet
 
   const probe = document.createElement('i');
@@ -188,7 +188,7 @@ export function createBoard(canvas, on) {
     const status = dead ? 'off' : waiting ? `${waiting.toLocaleString('en-IN')} waiting` : u > 0.7 ? `${Math.round(u * 100)}%` : '';
     if (status && view.k > 0.5) write(status, s.y + half + px * 2.15, 600, dead ? colours.soft : loadColour(waiting ? 0 : u), px);
     ctx.globalAlpha = 1;
-    if (pointed === n.id) {
+    if (pointed.has(n.id)) {
       const beat = still.matches ? 0.5 : (Math.sin(performance.now() / 260) + 1) / 2, d2 = 3 + beat * 2;
       ctx.beginPath(); ctx.roundRect(s.x - half - d2, s.y - half - d2, SIZE + d2 * 2, SIZE + d2 * 2, 15 + d2); ctx.strokeStyle = css(colours.hint, 1 - beat * 0.55); ctx.lineWidth = 3; ctx.stroke();
     }
@@ -289,8 +289,8 @@ export function createBoard(canvas, on) {
     select(id) { selected = id; }, link(id) { linking = id; },
     /** A frozen board can be looked at and tapped, not changed. */
     freeze(yes) { frozen = yes; marked = new Set(); },
-    /** Draw attention to one device, for hints. */
-    point(id) { pointed = id; },
+    /** Draw attention to one device, or several, for hints. */
+    point(ids) { pointed = new Set([ids ?? []].flat()); },
     mark(ids) { marked = new Set(ids); },
     /** Other players: { id, name, tone, x, y, sel }. Keeps their glide going. */
     guests(list) { visitors = list.map((v) => { const old = visitors.find((o) => o.id === v.id); return { ...v, px: old?.px, py: old?.py }; }); },
