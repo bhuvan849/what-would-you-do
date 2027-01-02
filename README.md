@@ -40,6 +40,7 @@ After changing a file, run `npm run stamp` before you commit. It updates the ver
 ## Learning the ideas
 
 - `src/concepts.js`: a two-minute tutorial for every device and idea, as data. Each demo is two small networks under the same traffic.
+- `src/tour.js`: the first-visit tour, and the short ones for a first board and a first company.
 - `src/explain.js`: shows one, and runs the demo on the real simulator. The tests check that every demo proves its point.
 
 ## Playing together

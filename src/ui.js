@@ -10,6 +10,7 @@ import { morphChart, setProgress, slowestOf, weekChart } from './chart.js';
 import { clock, diagnosis, incidentLog } from './story.js';
 import { CONCEPTS, CONCEPT_GROUPS, conceptForPart } from './concepts.js';
 import { explain, iconOf, isRead, readCount, toneOf } from './explain.js';
+import { boardTour, companyTour, firstTime, helloTour, runTour } from './tour.js';
 import { boardOf, buildProgress, closeBuild, levelState, nextLevel, openBuild } from './build/build.js';
 import { CHAPTERS as BUILD_CHAPTERS, LEVELS as BUILD_LEVELS } from './build/levels.js';
 import { diff, readHash } from './build/match.js';
@@ -73,6 +74,7 @@ function go(screen, change = {}) {
   const draw = () => {
     panel.onclick = null;
     SCREENS[screen]();
+    offerTour();
     scrollTo(0, 0);
     if (!calmMotion.matches) panel.animate([{ opacity: 0, transform: 'translateY(12px)' }, { opacity: 1, transform: 'none' }], { duration: 380, easing: 'cubic-bezier(.2,.8,.2,1)' });
   };
@@ -689,13 +691,34 @@ function end() {
 // ---------- Guide and start-up ----------
 const guide = $('#guide');
 guide.innerHTML = `<div class="top"><h2>Guide</h2><button class="text" id="close">Close</button></div>
+  <button class="link" id="retour">Take the tour again</button>
   <h3>The numbers</h3><dl><dt>Busy %</dt><dd>Load divided by capacity. Response time doubles at 50% and is ten times slower at 90%. Above 100%, requests fail.</dd>
   <dt>Trust</dt><dd>Falls with failures, slowness, stale or lost data. It decides how fast users grow. At 5% the company is finished.</dd>
   <dt>Engineering days</dt><dd>Your team's time each week. Adding or upgrading most parts uses it. Shrinking and removing is free. Unused days do not carry over.</dd>
   <dt>Company value</dt><dd>Your score: cash, plus ₹10 for each user, reduced by missing trust.</dd></dl>
   ${['Traffic', 'Data', 'Reliability', 'AI'].map((g) => `<h3>${g}</h3><dl>${PARTS.filter((p) => p.group === g).map((p) => `<dt>${p.name}</dt><dd>${p.what} ${p.trade}</dd>`).join('')}</dl>`).join('')}`;
 document.addEventListener('click', ({ target }) => { const id = target.closest('[data-learn]')?.dataset.learn; if (id) explain(id, { list: [id] }); });
-$('#help').onclick = () => guide.showModal();
+// ---------- Tours ----------
+/** The tour for the screen we are on, if it has one. */
+const tourHere = () => (MENUS.includes(game.screen) ? 'hello' : game.screen === 'build' && game.buildId !== 'sandbox' ? 'board' : game.screen === 'plan' && !game.state.practice ? 'company' : null);
+function tour(id) {
+  const from = game.screen;
+  if (id === 'board') return runTour(boardTour());
+  if (id === 'company') return runTour(companyTour(), () => scrollTo(0, 0));
+  const show = (screen) => { if (game.screen !== screen) go(screen); };
+  runTour(helloTour({
+    show, levels: BUILD_LEVELS.length, companies: WORLDS.length, ideas: CONCEPTS.length,
+    start: (to) => { if (to === 'build') go('build', { buildId: BUILD_LEVELS[0].id }); else show(to ?? from); },
+  }), () => show(from));
+}
+/** Offer a tour the first time a screen opens, once it has been drawn. */
+function offerTour() {
+  const id = tourHere(), mine = session;
+  if (id !== 'board' && id !== 'company') return;
+  setTimeout(() => { if (mine === session && !document.querySelector('dialog[open]') && firstTime(id)) tour(id); }, calmMotion.matches ? 60 : 650);
+}
+$('#retour').onclick = () => { guide.close(); tour(tourHere()); };
+$('#help').onclick = () => { $('#retour').hidden = !tourHere(); guide.showModal(); };
 $('#close').onclick = () => guide.close();
 guide.onclick = (e) => e.target === guide && guide.close();
 $('#quit').onclick = () => { if (game.screen === 'shared') { quitFriends(); friendsView = null; go('friends'); return; } go(game.screen === 'build' ? 'builds' : game.screen === 'learn' || game.state?.practice ? 'lessons' : 'home', game.state?.practice ? { state: null, plan: null } : {}); };
@@ -704,8 +727,11 @@ function boot(live) {
   let saved = live;
   try { saved ??= JSON.parse(localStorage.getItem(KEY)); } catch { /* nothing saved */ }
   game = { ...FRESH, ...saved };
+  // People who come by a friend's link get straight to it. So does anybody who has played before.
+  const fresh = !saved;
   if (followLink()) return;
   try { SCREENS[game.screen](); $('#quit').hidden = MENUS.includes(game.screen); document.body.classList.toggle('menu', MENUS.includes(game.screen)); } catch { game = { ...FRESH }; builds(); }
+  if (fresh && firstTime('hello')) tour('hello');
 }
 const hot = window.claude?.hot;
 hot?.snapshot?.(() => game);
